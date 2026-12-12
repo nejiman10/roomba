@@ -392,6 +392,52 @@ def _walk(o, path=""):
         yield path, o
 
 
+def _strip_ids(o):
+    if isinstance(o, dict):
+        return {k: _strip_ids(v) for k, v in o.items()
+                if not re.search(r"pmapv?Id|pmaps|robot_id|confPmapvId", k)}
+    if isinstance(o, list):
+        return [_strip_ids(v) for v in o]
+    return o
+
+
+def cmd_cloud_events(args) -> None:
+    """Offline: print each mission's timeline events (wetOut, error, pause...)
+    from a file saved by cloud-history. No login."""
+    data = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    hist = data.get("missionhistory_all")
+    if not isinstance(hist, list) or not hist:
+        hist = data.get("missionhistory") or []
+    want = set(args.type.split(",")) if args.type else None
+    for m in hist[: args.show]:
+        if not isinstance(m, dict):
+            continue
+        t = m.get("startTime")
+        when = time.strftime("%m-%d %H:%M", time.localtime(t)) if isinstance(t, (int, float)) else t
+        tl = m.get("timeline") or {}
+        print(f"\n## {when} done={m.get('done_raw')} pauseId={m.get('pauseId')} dur={m.get('durationM')}m "
+              f"oModeStats={fmt(m.get('oModeStats'))}")
+        t0 = tl.get("startTime") or t
+        for ev in tl.get("finEvents") or []:
+            if not isinstance(ev, dict):
+                continue
+            if want and ev.get("type") not in want:
+                continue
+            et = ev.get("startTime") or ev.get("time") or ev.get("ts")
+            rel = f"+{(et - t0) / 60:5.1f}m " if isinstance(et, (int, float)) and isinstance(t0, (int, float)) else ""
+            print(f"  {rel}{fmt(_strip_ids(ev))[:args.width]}")
+    if args.keys:
+        types = {}
+        for m in hist:
+            for ev in ((m or {}).get("timeline") or {}).get("finEvents") or []:
+                if isinstance(ev, dict):
+                    types.setdefault(ev.get("type"), set()).update(
+                        p for p, _ in _walk(_strip_ids(ev)))
+        print("\n== event types and their fields ==")
+        for k in sorted(types, key=str):
+            print(f"{k}: {', '.join(sorted(types[k]))}")
+
+
 def cmd_cloud_history(args) -> None:
     """Read-only: mission history, parts and robot info from iRobot's cloud,
     saved as raw JSON, then list every field whose name looks related to
@@ -1283,6 +1329,14 @@ def main(argv=None) -> None:
     ch.add_argument("--show", type=int, default=20, help="missions to summarise (default 20)")
     ch.add_argument("-o", "--output", help="raw JSON file (default cloud-history-<time>.json)")
     ch.set_defaults(func=cmd_cloud_history)
+
+    ce = sub.add_parser("cloud-events", help="offline: show timeline events (wetOut/error/pause) from a cloud-history file")
+    ce.add_argument("file")
+    ce.add_argument("--type", default="wetOut,error,pause", help="comma list of event types ('' = all)")
+    ce.add_argument("--show", type=int, default=12, help="missions to show (default 12, newest first)")
+    ce.add_argument("--width", type=int, default=600)
+    ce.add_argument("--keys", action="store_true", help="also list every event type and its fields")
+    ce.set_defaults(func=cmd_cloud_events)
 
     def conn(sp):
         sp.add_argument("--ip")

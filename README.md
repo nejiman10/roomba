@@ -63,6 +63,13 @@ python roomba_raw.py cloud-history -o logs/cloud.json
 `pad_actuator_report` などのメーカー向け診断データは、このAPIには含まれていない可能性が高いです。
 保存した JSON にはロボットの BLID が入るので、公開しないでください。
 
+保存したファイルから、ミッションごとのタイムラインイベント（`wetOut`・`error`・`pause`）を表示するには（ログイン不要）:
+
+```sh
+python roomba_raw.py cloud-events logs/cloud.json --keys
+python roomba_raw.py cloud-events logs/cloud.json --type ''   # 全イベント
+```
+
 ### 3. 水拭き関連の値をライブで見る
 
 ```sh
