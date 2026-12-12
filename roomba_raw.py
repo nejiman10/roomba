@@ -645,9 +645,19 @@ def diagnose_mop(path: Path) -> list[tuple[str, str, str]]:
     if not modes:
         out.append(("??", "operatingMode", "届いていません（このファームでは未対応の可能性）"))
     else:
-        mop = [m for m in modes if m & 4]
-        out.append(("OK" if mop else "NG", "operatingMode（4のビット=水拭き）",
-                    f"観測値 {modes}" + ("" if mop else " → ロボット自身が水拭きモードと言っていない")))
+        # time spent per mode during run (each sample holds until the next one)
+        secs: dict = {}
+        for (t0, m, *_), (t1, *_r) in zip(run_samples, run_samples[1:]):
+            secs[m] = secs.get(m, 0) + (t1 - t0)
+        total = sum(v for k, v in secs.items() if isinstance(k, int) and k & 6) or 1
+        mop_s = sum(v for k, v in secs.items() if isinstance(k, int) and k & 4)
+        share = mop_s / total * 100
+        names = {0: "なし", 1: "移動", 2: "吸引", 4: "水拭き", 6: "吸引+水拭き"}
+        detail = " / ".join(f"{k}({names.get(k, '?')}) {v / 60:.1f}分" for k, v in sorted(secs.items(), key=lambda x: str(x[0])))
+        status = "OK" if share >= 50 else "NG"
+        out.append((status, "operatingMode（4のビット=水拭き）の時間",
+                    f"{detail} → 清掃時間のうち水拭き {share:.0f}%"
+                    + ("" if status == "OK" else " → ロボット自身はほとんど水拭きしていないと言っている")))
 
     pads = sorted({str(p) for *_, p, _ in run_samples if p is not None})
     if pads:
