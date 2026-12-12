@@ -508,7 +508,7 @@ def cmd_send(args) -> None:
             info = sent.get("info")
             if info is not None and info.is_published() and not sent.get("acked"):
                 sent["acked"] = True
-                print("broker ack (PUBACK) received", file=sys.stderr)
+                print("written to the connection", file=sys.stderr)
             if lc.get("time") == sent["cmd"]["time"] and lc.get("command") == sent["cmd"]["command"]:
                 sent["verdict"] = "ok"
                 print(f"robot accepted: lastCommand = {fmt(lc)}", file=sys.stderr)
@@ -536,7 +536,7 @@ def cmd_send(args) -> None:
                 return True
         cmd["time"] = int(time.time())
         sent.update(done=True, cmd=cmd, at=time.time(),
-                    info=client.publish("cmd", json.dumps(cmd), qos=1))
+                    info=client.publish("cmd", json.dumps(cmd), qos=0))  # roombapy/dorita980 use QoS 0
         print("sent. watching (Ctrl+C to stop; the robot keeps cleaning)", file=sys.stderr)
         return False
 
