@@ -12,6 +12,7 @@ Subcommands:
   record     save every MQTT message to a JSONL file
   report     turn a JSONL recording into an HTML report
   send       start a mop-only job / pause / resume / dock (asks before sending)
+  set        write one setting via delta (asks before sending)
   snapshot   save the full current state (incl. black-box counters) to JSON
   diag       quick text check: did it really mop? (tank level etc.)
 
@@ -991,6 +992,67 @@ pose {len(a['poses'])}点 / 変化 {len(a['changes'])}件</p>
     print(f"wrote {out}")
 
 
+def cmd_set(args) -> None:
+    """Write one setting via the `delta` topic (same as roombapy's set_preference).
+
+    A dotted key (featureFlags.padWetoutEnable) sends the WHOLE parent
+    object with just that value changed, so the robot never sees a partial
+    object that could wipe the other entries. Then waits to see whether the
+    robot reports the new value."""
+    try:
+        value = json.loads(args.value)
+    except ValueError:
+        value = args.value
+    state: dict = {}
+    st = {"sent": None, "payload": None, "done": False, "t": time.time()}
+    top, _, sub = args.key.partition(".")
+
+    def handle(ts, topic, raw):
+        rep = reported_of(decode(raw))
+        if rep:
+            deep_merge(state, rep)
+
+    def tick(client):
+        if st["done"]:
+            return True
+        if st["sent"] is None:
+            if not client.is_connected() or top not in state:
+                if time.time() - st["t"] > 25:
+                    print(f"robot never reported '{top}', not sending", file=sys.stderr)
+                    return True
+                return False
+            cur = get_path(state, args.key)
+            if sub:
+                obj = json.loads(json.dumps(state[top]))
+                node = obj
+                parts = sub.split(".")
+                for part in parts[:-1]:
+                    node = node.setdefault(part, {})
+                node[parts[-1]] = value
+                payload = {"state": {top: obj}}
+            else:
+                payload = {"state": {top: value}}
+            print(f"current {args.key} = {fmt(cur)}", file=sys.stderr)
+            print("sending on delta: " + fmt(payload), file=sys.stderr)
+            if not args.yes and input("send? [y/N] ").strip().lower() != "y":
+                print("cancelled", file=sys.stderr)
+                return True
+            client.publish("delta", json.dumps(payload), qos=0)
+            st["sent"] = time.time()
+            return False
+        now = get_path(state, args.key)
+        if now == value:
+            print(f"robot now reports {args.key} = {fmt(now)}  (accepted)", file=sys.stderr)
+            st["done"] = True
+        elif time.time() - st["sent"] > 20:
+            print(f"robot still reports {args.key} = {fmt(now)} after 20s (ignored / read-only?)", file=sys.stderr)
+            st["done"] = True
+        return False
+
+    args.duration = 0
+    run_mqtt(args, handle, tick)
+
+
 def cmd_snapshot(args) -> None:
     """Save the robot's full current state (one merged JSON) and exit."""
     state: dict = {}
@@ -1093,6 +1155,13 @@ def main(argv=None) -> None:
     rp.add_argument("file")
     rp.add_argument("-o", "--out")
     rp.set_defaults(func=cmd_report)
+
+    se = sub.add_parser("set", help="write one setting via delta (e.g. featureFlags.padWetoutEnable 0)")
+    conn(se)
+    se.add_argument("key", help="setting name, dotted for nested (featureFlags.padWetoutEnable)")
+    se.add_argument("value", help="JSON value: 0, 1, true, \"text\" ...")
+    se.add_argument("-y", "--yes", action="store_true")
+    se.set_defaults(func=cmd_set)
 
     sn = sub.add_parser("snapshot", help="save the robot's full current state to a JSON file")
     conn(sn)

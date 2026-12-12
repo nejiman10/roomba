@@ -89,7 +89,8 @@ def mission():
     if SCENARIO == "carpet":
         yield from mission_carpet()
         return
-    yield {"detectedPad": "reusable", "padWetness": {"disposable": 2, "reusable": 2},
+    yield {"featureFlags": {"padWetoutEnable": 1, "rugTraversal": 1},
+           "detectedPad": "reusable", "padWetness": {"disposable": 2, "reusable": 2},
            "rankOverlap": 67, "tankLvl": 100, "lidOpen": False, "tankPresent": True,
            "mopReady": {"tankPresent": True, "lidClosed": True}, "batPct": 100,
            "cleanMissionStatus": {"cycle": "none", "phase": "charge", "mssnM": 0, "sqft": 0},
@@ -154,6 +155,9 @@ def handle(conn):
                     conn.sendall(bytes([0x40, 2]) + pid)
                 print(f"COMMAND on {topic}: {rest.decode()}", flush=True)
                 cmd = json.loads(rest)
+                if topic == "delta":
+                    publish(conn, f"$aws/things/{BLID}/shadow/update", shadow(cmd["state"]))
+                    continue
                 mode = (cmd.get("regions") or [{}])[0].get("params", {}).get("operatingMode", 0)
                 publish(conn, f"$aws/things/{BLID}/shadow/update",
                         shadow({"lastCommand": cmd, "cleanMissionStatus": {"phase": "run", "cycle": "clean", "operatingMode": mode}}))
