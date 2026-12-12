@@ -938,7 +938,7 @@ def main(argv=None) -> None:
 
     sd = sub.add_parser("send", help="send a command: start (mop only by default) / pause / resume / stop / dock")
     conn(sd)
-    sd.add_argument("action", choices=["start", "pause", "resume", "stop", "dock"])
+    sd.add_argument("action", choices=["start", "spot", "wipe", "pause", "resume", "stop", "dock", "find"])
     sd.add_argument("--mode", type=int, default=4, help="operatingMode for start: 4=mop only (default), 6=vac+mop, 2=vac only")
     sd.add_argument("--wetness", type=int, default=2, choices=[1, 2, 3], help="pad wetness 1-3 (default 2)")
     sd.add_argument("--region", action="append", help="room id (default: rooms of the app's last job)")
