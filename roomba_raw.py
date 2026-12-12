@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Read-only raw data recorder for iRobot Roomba (Combo j7 / RCA-Y1 etc.).
 
-Talks to the robot over its local MQTT interface (TLS, port 8883) and never
-publishes anything, so it cannot change the robot's settings.
+Talks to the robot over its local MQTT interface (TLS, port 8883). Every
+subcommand except `send` is read-only and publishes nothing.
 
 Subcommands:
   discover   find robots on the LAN (UDP broadcast on port 5678)
@@ -11,6 +11,7 @@ Subcommands:
   watch      print mop-related fields live as they change
   record     save every MQTT message to a JSONL file
   report     turn a JSONL recording into an HTML report
+  send       start a mop-only job / pause / resume / dock (asks before sending)
   diag       quick text check: did it really mop? (tank level etc.)
 
 Only needs Python 3.9+ and paho-mqtt (pip install paho-mqtt).
@@ -323,8 +324,11 @@ def make_client(blid: str, password: str):
     return client
 
 
-def run_mqtt(args, on_payload) -> None:
-    """Connect, subscribe to everything, call on_payload(ts, topic, raw)."""
+def run_mqtt(args, on_payload, on_tick=None) -> None:
+    """Connect, subscribe to everything, call on_payload(ts, topic, raw).
+
+    on_tick(client) is called every 0.2s from the main thread; return True
+    from it to stop."""
     ip, blid, pw = resolve(args)
     client = make_client(blid, pw)
     stop = {"flag": False}
@@ -362,6 +366,8 @@ def run_mqtt(args, on_payload) -> None:
     try:
         while not stop["flag"] and (end is None or time.time() < end):
             time.sleep(0.2)
+            if on_tick and on_tick(client):
+                break
     finally:
         client.disconnect()
         client.loop_stop()
@@ -394,6 +400,8 @@ def cmd_watch(args) -> None:
                 print(f"{datetime.fromtimestamp(ts):%H:%M:%S} [{topic}] {raw[:300]!r}")
             return
         deep_merge(state, rep)
+        if "lastCommand" in rep:
+            remember_start(state)
         stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
         if args.all:
             print(f"{stamp} {fmt(rep)}")
@@ -409,6 +417,110 @@ def cmd_watch(args) -> None:
         sys.stdout.flush()
 
     run_mqtt(args, handle)
+
+
+# --------------------------------------------------------------------------
+# commands (the only part that writes to the robot)
+
+
+def find_last_start(path: Path) -> dict:
+    """The last app-started job (with map and rooms) found in a recording."""
+    found = {}
+    for rec in load_recording(path):
+        lc = (reported_of(rec.get("json")) or {}).get("lastCommand")
+        if isinstance(lc, dict) and lc.get("command") == "start" and lc.get("pmap_id"):
+            found = lc
+    return found
+
+
+def remember_start(state: dict) -> None:
+    """Keep the app's last job (map + rooms) so `send start` can reuse it."""
+    lc = state.get("lastCommand")
+    if isinstance(lc, dict) and lc.get("command") == "start" and lc.get("pmap_id"):
+        cfg = load_config()
+        if cfg.get("last_start") != lc:
+            cfg["last_start"] = lc
+            save_config(cfg)
+
+
+def cmd_send(args) -> None:
+    """Start a mop-only (or other mode) clean, or pause/resume/dock.
+
+    For `start`, the map id and room id are taken from the robot's own
+    lastCommand (the last job the app started), so only the mode and
+    wetness change. Then it keeps printing mop fields like `watch`, and
+    optionally records to a file, until Ctrl+C.
+    """
+    state: dict = {}
+    sent = {"done": False, "t": time.time()}
+    fh = open(args.out, "a", encoding="utf-8") if args.out else None
+    last: dict = {}
+
+    def build():
+        if args.action != "start":
+            return {"command": args.action, "time": int(time.time()), "initiator": "localApp"}
+        lc = state.get("lastCommand") or {}
+        if not lc.get("pmap_id"):
+            lc = find_last_start(Path(args.from_log)) if args.from_log else load_config().get("last_start") or {}
+        pmap = args.pmap_id or lc.get("pmap_id")
+        pmapv = args.pmapv_id or lc.get("user_pmapv_id")
+        regions = lc.get("regions") if isinstance(lc.get("regions"), list) else None
+        if args.region:
+            regions = [{"region_id": r, "type": "rid"} for r in args.region]
+        if not pmap or not regions:
+            sys.exit("no map/room info. Start a job once from the app (so lastCommand has pmap_id and"
+                     " regions), or pass --pmap-id/--pmapv-id/--region.")
+        new_regions = []
+        for r in regions:
+            params = dict(r.get("params") or {})
+            params["operatingMode"] = args.mode
+            params["padWetness"] = {"disposable": args.wetness, "reusable": args.wetness}
+            new_regions.append({"region_id": r.get("region_id"), "type": r.get("type", "rid"), "params": params})
+        return {"command": "start", "time": int(time.time()), "initiator": "localApp", "ordered": 1,
+                "pmap_id": pmap, "regions": new_regions, "user_pmapv_id": pmapv}
+
+    def handle(ts, topic, raw):
+        obj = decode(raw)
+        if fh:
+            rec = {"ts": round(ts, 3), "topic": topic}
+            rec["json" if obj is not None else "raw"] = obj if obj is not None else raw.decode("latin-1")
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+        rep = reported_of(obj)
+        if rep is None:
+            return
+        deep_merge(state, rep)
+        if not sent["done"]:
+            return
+        stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        for f in MOP_FIELDS:
+            v = get_path(state, f)
+            if v is not None and (f not in last or last[f] != v):
+                print(f"{stamp} {f} = {fmt(v)}", flush=True)
+                last[f] = v
+
+    def tick(client):
+        if sent["done"]:
+            return False
+        ready = "lastCommand" in state or args.action != "start" or (args.pmap_id and args.region)
+        if not ready and time.time() - sent["t"] < 15:
+            return False
+        cmd = build()
+        print("sending: " + fmt(cmd), file=sys.stderr)
+        if not args.yes:
+            if input("send this to the robot? [y/N] ").strip().lower() != "y":
+                print("cancelled", file=sys.stderr)
+                return True
+        client.publish("cmd", json.dumps(cmd), qos=1)
+        sent["done"] = True
+        print("sent. watching (Ctrl+C to stop; the robot keeps cleaning)", file=sys.stderr)
+        return False
+
+    try:
+        run_mqtt(args, handle, tick)
+    finally:
+        if fh:
+            fh.close()
 
 
 # --------------------------------------------------------------------------
@@ -437,6 +549,8 @@ def cmd_record(args) -> None:
         rep = reported_of(obj)
         if rep:
             deep_merge(state, rep)
+            if "lastCommand" in rep:
+                remember_start(state)
         if not args.quiet:
             phase = get_path(state, "cleanMissionStatus.phase")
             print(f"\r{n['msgs']} msgs  phase={phase}  pad={state.get('detectedPad')}  "
@@ -821,6 +935,19 @@ def main(argv=None) -> None:
     w.add_argument("--pose", action="store_true", help="also print pose updates")
     w.add_argument("--field", action="append", help="extra dotted field to watch (repeatable)")
     w.set_defaults(func=cmd_watch)
+
+    sd = sub.add_parser("send", help="send a command: start (mop only by default) / pause / resume / stop / dock")
+    conn(sd)
+    sd.add_argument("action", choices=["start", "pause", "resume", "stop", "dock"])
+    sd.add_argument("--mode", type=int, default=4, help="operatingMode for start: 4=mop only (default), 6=vac+mop, 2=vac only")
+    sd.add_argument("--wetness", type=int, default=2, choices=[1, 2, 3], help="pad wetness 1-3 (default 2)")
+    sd.add_argument("--region", action="append", help="room id (default: rooms of the app's last job)")
+    sd.add_argument("--from-log", help="take map/rooms from the last app-started job in this recording")
+    sd.add_argument("--pmap-id")
+    sd.add_argument("--pmapv-id")
+    sd.add_argument("-o", "--out", help="also record everything to this JSONL file")
+    sd.add_argument("-y", "--yes", action="store_true", help="don't ask before sending")
+    sd.set_defaults(func=cmd_send)
 
     r = sub.add_parser("record", help="record all MQTT messages to JSONL")
     conn(r)

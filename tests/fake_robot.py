@@ -145,6 +145,18 @@ def handle(conn):
                 for rep in mission():
                     publish(conn, f"$aws/things/{BLID}/shadow/update", shadow(rep))
                     time.sleep(0.02)
+            elif kind == 3:  # PUBLISH from client (a command)
+                tl = struct.unpack("!H", body[:2])[0]
+                topic = body[2:2 + tl].decode()
+                rest = body[2 + tl:]
+                if (typ >> 1) & 3:
+                    pid, rest = rest[:2], rest[2:]
+                    conn.sendall(bytes([0x40, 2]) + pid)
+                print(f"COMMAND on {topic}: {rest.decode()}", flush=True)
+                cmd = json.loads(rest)
+                mode = (cmd.get("regions") or [{}])[0].get("params", {}).get("operatingMode", 0)
+                publish(conn, f"$aws/things/{BLID}/shadow/update",
+                        shadow({"lastCommand": cmd, "cleanMissionStatus": {"phase": "run", "cycle": "clean", "operatingMode": mode}}))
             elif kind == 12:  # PINGREQ
                 conn.sendall(bytes([0xD0, 0]))
             elif kind == 14:  # DISCONNECT

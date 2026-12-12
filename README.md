@@ -116,6 +116,21 @@ python roomba_raw.py diag logs/2026-12-12.jsonl
 レポートには、水拭き関連フィールドの変化タイムライン、最終状態、走行軌跡（`pose` が届く場合）、
 受信した全フィールドが入ります。
 
+## 水拭きのみで動かす（`send`）
+
+このコマンドだけはロボットに指令を送ります（送信前に確認が出ます）。
+
+```sh
+# 前回アプリで開始したジョブと同じ地図・部屋で、モードだけ「水拭きのみ(4)」にして開始
+python roomba_raw.py send start --from-log logs/前回の記録.jsonl -o logs/moponly.jsonl
+python roomba_raw.py send start --mode 4 --wetness 3     # 水量多め
+python roomba_raw.py send pause / resume / dock          # 一時停止・再開・帰還
+```
+
+- 地図ID・部屋IDは、アプリで開始したジョブの `lastCommand` から取ります。`record` / `watch` 中に見つけたものは config.json の `last_start` に覚えておくので、2回目以降は `--from-log` なしで使えます
+- 送信後は `watch` と同じ表示になり、`-o` を付ければ同時に記録します。Ctrl+C でツールを止めても掃除は続きます
+- `operatingMode: 4`（水拭きのみ）は、ロボットの機能表 `cap.oMode`（78 = 2+4+8+64）に含まれていますが、iRobotアプリから送られるのを確認した値ではありません。受け付けられない場合もあります
+
 ## 見ておくと良いフィールド
 
 | フィールド | 意味（コミュニティでの解釈） |
