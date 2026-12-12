@@ -500,10 +500,33 @@ def cmd_send(args) -> None:
                 last[f] = v
 
     def tick(client):
-        if sent["done"]:
+        if sent.get("verdict"):
             return False
-        ready = "lastCommand" in state or args.action != "start" or (args.pmap_id and args.region)
-        if not ready and time.time() - sent["t"] < 15:
+        if sent["done"]:
+            # did the robot take it? lastCommand echoes accepted commands
+            lc = state.get("lastCommand") or {}
+            info = sent.get("info")
+            if info is not None and info.is_published() and not sent.get("acked"):
+                sent["acked"] = True
+                print("broker ack (PUBACK) received", file=sys.stderr)
+            if lc.get("time") == sent["cmd"]["time"] and lc.get("command") == sent["cmd"]["command"]:
+                sent["verdict"] = "ok"
+                print(f"robot accepted: lastCommand = {fmt(lc)}", file=sys.stderr)
+            elif time.time() - sent["at"] > 15:
+                sent["verdict"] = "ignored"
+                print("robot did NOT echo the command in lastCommand within 15s (ignored or not delivered).\n"
+                      f"  ack={'yes' if sent.get('acked') else 'no'}  current lastCommand = {fmt(lc)}\n"
+                      "  Is another watch/record running? Only one local connection works at a time.",
+                      file=sys.stderr)
+            return False
+        # wait until connected AND the robot has sent its state, so we know
+        # this connection is the live one
+        if not client.is_connected() or "cleanMissionStatus" not in state:
+            if time.time() - sent["t"] > 20 and not sent.get("warned"):
+                sent["warned"] = True
+                print("no state from robot yet (another client connected?). still waiting...", file=sys.stderr)
+            return False
+        if args.action == "start" and "lastCommand" not in state and time.time() - sent["t"] < 15:
             return False
         cmd = build()
         print("sending: " + fmt(cmd), file=sys.stderr)
@@ -511,8 +534,9 @@ def cmd_send(args) -> None:
             if input("send this to the robot? [y/N] ").strip().lower() != "y":
                 print("cancelled", file=sys.stderr)
                 return True
-        client.publish("cmd", json.dumps(cmd), qos=1)
-        sent["done"] = True
+        cmd["time"] = int(time.time())
+        sent.update(done=True, cmd=cmd, at=time.time(),
+                    info=client.publish("cmd", json.dumps(cmd), qos=1))
         print("sent. watching (Ctrl+C to stop; the robot keeps cleaning)", file=sys.stderr)
         return False
 
