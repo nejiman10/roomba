@@ -8,6 +8,7 @@ Subcommands:
   discover   find robots on the LAN (UDP broadcast on port 5678)
   password   fetch the local password (hold HOME on the dock first)
   cloud-password  get it via iRobot account login (models that refuse the above)
+  cloud-history   read-only mission history / parts from the iRobot cloud
   watch      print mop-related fields live as they change
   record     save every MQTT message to a JSONL file
   report     turn a JSONL recording into an HTML report
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import signal
 import socket
@@ -244,14 +246,12 @@ def _http_json(url: str, data: bytes | None = None, headers: dict | None = None)
         sys.exit(f"HTTP {e.code} from {url.split('?')[0]}: {body}")
 
 
-def cmd_cloud_password(args) -> None:
-    """Log in to the iRobot cloud once and read the robot's local password.
+def cloud_login(args) -> tuple[dict, dict]:
+    """Endpoint discovery -> Gigya accounts.login -> iRobot /v2/login.
 
-    Same flow as dorita980's get-roomba-password-cloud: endpoint discovery ->
-    Gigya accounts.login -> iRobot /v2/login, whose answer lists every robot
-    with its BLID and local password. The iRobot account password is used
-    for this one request and never saved.
-    """
+    Same flow as dorita980's get-roomba-password-cloud. Returns
+    (deployment, login answer). The iRobot account password is used for
+    this one request and never saved."""
     import getpass
     import urllib.parse
 
@@ -291,27 +291,173 @@ def cmd_cloud_password(args) -> None:
         sys.exit(f"iRobot login failed: {g.get('errorCode')} {g.get('errorMessage') or ''} {g.get('errorDetails') or ''}{hint}")
 
     body = json.dumps({
-        "app_id": "ANDROID-C7FB240E-DF34-42D7-AE4E-A8C17079A294",
+        "app_id": IROBOT_APP_ID,
         "assume_robot_ownership": 0,
         "gigya": {"signature": g["UIDSignature"], "timestamp": g["signatureTimestamp"], "uid": g["UID"]},
     }).encode()
     res = _http_json(f"{http_base}/v2/login", body, {"Content-Type": "application/json"})
-    robots = res.get("robots") or {}
-    if not robots:
-        sys.exit(f"no robots in the account answer: {fmt({k: v for k, v in res.items() if k != 'credentials'})[:300]}")
+    return dep, res
 
-    cfg = load_config()
-    want = args.blid or cfg.get("blid")
+
+IROBOT_APP_ID = "ANDROID-C7FB240E-DF34-42D7-AE4E-A8C17079A294"
+
+
+def pick_robot(args, robots: dict) -> str:
+    want = args.blid or load_config().get("blid")
     for blid, r in robots.items():
-        print(f"robot \"{r.get('name')}\" sku={r.get('sku')} sw={r.get('softwareVer')} blid={blid}")
+        print(f"robot \"{r.get('name')}\" sku={r.get('sku')} sw={r.get('softwareVer')} blid={blid}", file=sys.stderr)
     pick = want if want in robots else (next(iter(robots)) if len(robots) == 1 else None)
     if pick is None:
         sys.exit("several robots; run again with --blid <one of the above>")
+    return pick
+
+
+def cmd_cloud_password(args) -> None:
+    """Log in to the iRobot cloud once and read the robot's local password."""
+    _, res = cloud_login(args)
+    robots = res.get("robots") or {}
+    if not robots:
+        sys.exit(f"no robots in the account answer: {fmt({k: v for k, v in res.items() if k != 'credentials'})[:300]}")
+    pick = pick_robot(args, robots)
+    cfg = load_config()
     cfg.update({"blid": pick, "password": robots[pick].get("password")})
     if robots[pick].get("name"):
         cfg["name"] = robots[pick]["name"]
     save_config(cfg)
     print(f"saved blid/password of \"{robots[pick].get('name')}\" to {CONFIG_PATH}")
+
+
+def sigv4_headers(creds: dict, method: str, url: str, query: dict) -> dict:
+    """AWS SigV4 for iRobot's API gateway (service execute-api), as
+    roombapy-prime / ha_roomba_plus sign the Classic REST calls."""
+    import hashlib
+    import hmac
+    import urllib.parse
+    from datetime import datetime, timezone
+
+    u = urllib.parse.urlparse(url)
+    region = creds["CognitoId"].split(":")[0]
+    now = datetime.now(timezone.utc)
+    amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    qs = "&".join(f"{urllib.parse.quote(k, safe='~')}={urllib.parse.quote(str(query[k]), safe='~')}"
+                  for k in sorted(query))
+    hdr = {"accept": "application/json", "content-type": "application/json", "host": u.netloc,
+           "user-agent": "aws-sdk-iOS/2.27.6 iOS/18.0.1 en_US", "x-amz-date": amz_date}
+    names = sorted(hdr)
+    creq = "\n".join([method, urllib.parse.quote(u.path, safe="/"), qs,
+                      "".join(f"{k}:{hdr[k]}\n" for k in names), ";".join(names),
+                      hashlib.sha256(b"").hexdigest()])
+    scope = f"{day}/{region}/execute-api/aws4_request"
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(creq.encode()).hexdigest()])
+
+    def h(k, m):
+        return hmac.new(k, m.encode(), hashlib.sha256).digest()
+    key = h(h(h(h(f"AWS4{creds['SecretKey']}".encode(), day), region), "execute-api"), "aws4_request")
+    sig = hmac.new(key, sts.encode(), hashlib.sha256).hexdigest()
+    hdr["Authorization"] = (f"AWS4-HMAC-SHA256 Credential={creds['AccessKeyId']}/{scope}, "
+                            f"SignedHeaders={';'.join(names)}, Signature={sig}")
+    hdr["x-amz-security-token"] = creds["SessionToken"]
+    return hdr
+
+
+def _signed_get(creds: dict, url: str, query: dict):
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    full = url + ("?" + urllib.parse.urlencode(query) if query else "")
+    req = urllib.request.Request(full, headers=sigv4_headers(creds, "GET", url, query))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            text = r.read().decode("utf-8")
+            return json.loads(text) if text else {}
+    except urllib.error.HTTPError as e:
+        return {"_http_error": e.code, "_body": e.read().decode("utf-8", "replace")[:500]}
+    except Exception as e:  # noqa: BLE001 - keep going with the other endpoints
+        return {"_error": f"{type(e).__name__}: {e}"}
+
+
+HISTORY_KEYWORDS = re.compile(
+    r"pad|actuat|mob|psm|encoder|stall|brake|pump|water|wet|tank|fluid|mop|scrub|"
+    r"error|err|pause|result|done|reason|fault|1008|1007|213|215", re.I)
+
+
+def _walk(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from _walk(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from _walk(v, f"{path}[{i}]")
+    else:
+        yield path, o
+
+
+def cmd_cloud_history(args) -> None:
+    """Read-only: mission history, parts and robot info from iRobot's cloud,
+    saved as raw JSON, then list every field whose name looks related to
+    the pad / pump / errors."""
+    dep, res = cloud_login(args)
+    robots = res.get("robots") or {}
+    creds = res.get("credentials") or {}
+    base = (dep.get("httpBaseAuth") or "").rstrip("/")
+    if not robots or not creds.get("SecretKey") or not base:
+        sys.exit("login answer has no robots / credentials / httpBaseAuth")
+    blid = pick_robot(args, robots)
+
+    out = {"robot": {k: v for k, v in robots[blid].items() if k != "password"}}
+    calls = {
+        "missionhistory": (f"{base}/v1/{blid}/missionhistory",
+                           {"app_id": IROBOT_APP_ID, "filterType": "omit_quickly_canceled_not_scheduled",
+                            "supportedDoneCodes": "dndEnd,returnHomeEnd", "count": "100"}),
+        "missionhistory_all": (f"{base}/v1/{blid}/missionhistory",
+                               {"maxReports": str(args.count), "supportedDoneCodes": "dndEnd,returnHomeEnd"}),
+        "parts": (f"{base}/v1/robots/{blid}/parts", {}),
+    }
+    for name, (url, q) in calls.items():
+        print(f"GET {url.replace(blid, '<blid>').split('//', 1)[-1]} ...", file=sys.stderr)
+        out[name] = _signed_get(creds, url, q)
+        d = out[name]
+        n = len(d) if isinstance(d, list) else ("error " + str(d.get("_http_error") or d.get("_error"))
+                                                if isinstance(d, dict) and ("_http_error" in d or "_error" in d)
+                                                else f"{len(d)} keys")
+        print(f"  -> {n}", file=sys.stderr)
+
+    path = Path(args.output or f"cloud-history-{time.strftime('%Y%m%d-%H%M%S')}.json").resolve()
+    path.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    print(f"saved raw answers to {path}")
+
+    # summary: newest missions first
+    hist = out.get("missionhistory_all")
+    if not isinstance(hist, list) or not hist:
+        hist = out.get("missionhistory") if isinstance(out.get("missionhistory"), list) else []
+    if hist:
+        print(f"\n== missions ({len(hist)}) ==")
+        keys = sorted({k for m in hist if isinstance(m, dict) for k in m})
+        print("fields: " + ", ".join(keys))
+        for m in hist[: args.show]:
+            if not isinstance(m, dict):
+                continue
+            t = m.get("startTime") or m.get("start")
+            when = time.strftime("%m-%d %H:%M", time.localtime(t)) if isinstance(t, (int, float)) else t
+            extra = {k: v for k, v in m.items()
+                     if HISTORY_KEYWORDS.search(k) and v not in (None, 0, "", [], {})}
+            print(f"- {when} done={m.get('done')} dur={m.get('durationM')}m {fmt(extra)[:400]}")
+
+    print("\n== fields that look pad / pump / error related (all answers) ==")
+    seen = {}
+    for p, v in _walk({k: v for k, v in out.items() if k != "robot"}):
+        leaf = re.sub(r"\[\d+\]", "[]", p)
+        if HISTORY_KEYWORDS.search(leaf.split(".")[-1]) or HISTORY_KEYWORDS.search(str(v)) and isinstance(v, str):
+            seen.setdefault(leaf, set()).add(fmt(v)[:60])
+    for leaf in sorted(seen):
+        vals = sorted(seen[leaf])
+        print(f"{leaf}: {', '.join(vals[:8])}{' ...' if len(vals) > 8 else ''}")
+    if not seen:
+        print("(none)")
 
 
 # --------------------------------------------------------------------------
@@ -1128,6 +1274,15 @@ def main(argv=None) -> None:
     cp.add_argument("--blid", help="pick this robot if the account has several")
     cp.add_argument("--country", default="JP", help="country code for endpoint discovery (default JP)")
     cp.set_defaults(func=cmd_cloud_password)
+
+    ch = sub.add_parser("cloud-history", help="read-only: mission history / parts from the iRobot cloud (raw JSON)")
+    ch.add_argument("--email")
+    ch.add_argument("--blid")
+    ch.add_argument("--country", default="JP")
+    ch.add_argument("--count", type=int, default=100, help="missions to ask for (default 100)")
+    ch.add_argument("--show", type=int, default=20, help="missions to summarise (default 20)")
+    ch.add_argument("-o", "--output", help="raw JSON file (default cloud-history-<time>.json)")
+    ch.set_defaults(func=cmd_cloud_history)
 
     def conn(sp):
         sp.add_argument("--ip")

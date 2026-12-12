@@ -51,6 +51,18 @@ python roomba_raw.py cloud-password
 クラウドにログインして BLID とローカルパスワードを受け取り、config.json に保存します。
 アカウントのパスワードは保存しません。ログインできるのはこの1回だけで、以降の記録はローカル通信のみです。
 
+#### クラウドのミッション履歴を読む（読み取り専用）
+
+```sh
+python roomba_raw.py cloud-history -o logs/cloud.json
+```
+
+同じ方法でログインし、iRobot クラウドの `missionhistory`（アプリの履歴の元データ）と `parts`（消耗品カウンタ）を
+そのまま JSON に保存します。最後に、パッド・ポンプ・エラー関係に見えるフィールド名と値を一覧表示します。
+署名方式（AWS SigV4）とエンドポイントは [roombapy-prime](https://pypi.org/project/roombapy-prime/) の Classic 用実装と同じです。
+`pad_actuator_report` などのメーカー向け診断データは、このAPIには含まれていない可能性が高いです。
+保存した JSON にはロボットの BLID が入るので、公開しないでください。
+
 ### 3. 水拭き関連の値をライブで見る
 
 ```sh
