@@ -272,6 +272,9 @@ def cmd_cloud_password(args) -> None:
             hint = ("\n-> email/password was rejected. If you sign in to the iRobot app with Google/Apple/LINE,"
                     " the account has no password: set one via 'forgot password' in the app, then retry."
                     "\n-> or try another region: --country US / --country EU")
+        if g.get("errorCode") == 403120:
+            hint = ("\n-> account is temporarily locked after failed logins. Unlock/reset it from the"
+                    " iRobot app or the email iRobot sent, wait a bit, then retry once.")
         sys.exit(f"iRobot login failed: {g.get('errorCode')} {g.get('errorMessage') or ''} {g.get('errorDetails') or ''}{hint}")
 
     body = json.dumps({
