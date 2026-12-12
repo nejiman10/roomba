@@ -65,7 +65,7 @@ MOP_FIELDS = [
     "lastCommand",
     "batPct",
     # robot's own "black box" counters. bbpause.pauses = last 10 pause
-    # reasons (ring buffer, error codes such as 1008 = mop arm stalled)
+    # reasons, newest first (error codes such as 1008 = mop arm stalled)
     "bbpause",
     "bbrun",
     "bbrstinfo",
@@ -773,6 +773,18 @@ def _dict_diff(old, new) -> str:
     return f"{fmt(old)} → {fmt(new)}"
 
 
+def pushed_codes(old: list, new: list) -> list:
+    """Codes newly pushed into the bbpause ring buffer.
+
+    Observed on a Combo j9+ (stingray 24.29.5): newest entry FIRST, the
+    oldest falls off the end. The smallest shift k with new[k:] equal to
+    the head of old means new[:k] were added."""
+    for k in range(1, len(new) + 1):
+        if new[k:] == old[:len(new) - k]:
+            return new[:k]
+    return new
+
+
 def diagnose_blackbox(path: Path) -> list[tuple[str, str, str]]:
     """Changes of the robot's black-box counters during the recording.
 
@@ -801,18 +813,13 @@ def diagnose_blackbox(path: Path) -> list[tuple[str, str, str]]:
         p0 = (first["bbpause"] or {}).get("pauses") or []
         p1 = (last["bbpause"] or {}).get("pauses") or []
         n0, n1 = p0.count(1008), p1.count(1008)
-        out.append(("NG" if 1008 in p1 else "OK", "bbpause.pauses（直近10回の一時停止理由）",
+        out.append(("NG" if 1008 in p1 else "OK", "bbpause.pauses（直近10回の一時停止理由・新しい順）",
                     f"開始時 {p0} → 終了時 {p1}。1008(モップアーム停止) {n0}件→{n1}件"))
         for ts, k, o, n in events:
             if k == "bbpause":
                 old = (o or {}).get("pauses") or []
                 new = (n or {}).get("pauses") or []
-                # ring buffer: find what was pushed in
-                added = new
-                for shift in range(len(old) + 1):
-                    if old[shift:] == new[:len(old) - shift]:
-                        added = new[len(old) - shift:]
-                        break
+                added = pushed_codes(old, new)
                 out.append(("NG" if 1008 in added else "??", f"bbpause 変化を受信 {t(ts)}",
                             f"新しく記録: {added}" + (" ← 1008 モップアーム停止" if 1008 in added else "")))
     else:
