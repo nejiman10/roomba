@@ -7,6 +7,7 @@ publishes anything, so it cannot change the robot's settings.
 Subcommands:
   discover   find robots on the LAN (UDP broadcast on port 5678)
   password   fetch the local password (hold HOME on the dock first)
+  cloud-password  get it via iRobot account login (models that refuse the above)
   watch      print mop-related fields live as they change
   record     save every MQTT message to a JSONL file
   report     turn a JSONL recording into an HTML report
@@ -203,7 +204,8 @@ def cmd_password(args) -> None:
                 if not chunk:
                     break
                 if chunk == bytes.fromhex("f005efcc3b2903"):
-                    sys.exit("robot says: password only available from the iRobot cloud.")
+                    sys.exit("robot says: password only available from the iRobot cloud.\n"
+                             "Run: python roomba_raw.py cloud-password")
                 raw += chunk
                 if len(raw) >= 2:
                     want = raw[1]
@@ -215,6 +217,77 @@ def cmd_password(args) -> None:
         cfg["blid"] = args.blid
     save_config(cfg)
     print(f"password saved to {CONFIG_PATH}")
+
+
+def _http_json(url: str, data: bytes | None = None, headers: dict | None = None) -> dict:
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:300]
+        sys.exit(f"HTTP {e.code} from {url.split('?')[0]}: {body}")
+
+
+def cmd_cloud_password(args) -> None:
+    """Log in to the iRobot cloud once and read the robot's local password.
+
+    Same flow as dorita980's get-roomba-password-cloud: endpoint discovery ->
+    Gigya accounts.login -> iRobot /v2/login, whose answer lists every robot
+    with its BLID and local password. The iRobot account password is used
+    for this one request and never saved.
+    """
+    import getpass
+    import urllib.parse
+
+    email = args.email or input("iRobot account email: ").strip()
+    secret = os.environ.get("IROBOT_PASSWORD") or getpass.getpass("iRobot account password: ")
+
+    cc = args.country.upper()
+    disc = _http_json(f"https://disc-prod.iot.irobotapi.com/v1/discover/endpoints?country_code={cc}")
+    if "gigya" not in disc and cc != "US":
+        disc = _http_json("https://disc-prod.iot.irobotapi.com/v1/discover/endpoints?country_code=US")
+    gig = disc.get("gigya") or {}
+    deps = disc.get("deployments") or {}
+    dep = deps.get(disc.get("current_deployment")) or next(
+        (deps[k] for k in sorted(deps, reverse=True) if isinstance(deps[k], dict) and deps[k].get("httpBase")), {})
+    http_base = dep.get("httpBase") or disc.get("httpBase")
+    if not gig.get("api_key") or not gig.get("datacenter_domain") or not http_base:
+        sys.exit(f"unexpected discovery answer: {fmt(disc)[:300]}")
+
+    form = urllib.parse.urlencode({
+        "apiKey": gig["api_key"], "loginID": email, "password": secret,
+        "targetEnv": "mobile", "format": "json",
+    }).encode()
+    g = _http_json(f"https://accounts.{gig['datacenter_domain']}/accounts.login", form,
+                   {"Content-Type": "application/x-www-form-urlencoded"})
+    if g.get("errorCode", 0) != 0 or not g.get("UID"):
+        sys.exit(f"iRobot login failed: {g.get('errorCode')} {g.get('errorMessage') or ''} {g.get('errorDetails') or ''}")
+
+    body = json.dumps({
+        "app_id": "ANDROID-C7FB240E-DF34-42D7-AE4E-A8C17079A294",
+        "assume_robot_ownership": 0,
+        "gigya": {"signature": g["UIDSignature"], "timestamp": g["signatureTimestamp"], "uid": g["UID"]},
+    }).encode()
+    res = _http_json(f"{http_base}/v2/login", body, {"Content-Type": "application/json"})
+    robots = res.get("robots") or {}
+    if not robots:
+        sys.exit(f"no robots in the account answer: {fmt({k: v for k, v in res.items() if k != 'credentials'})[:300]}")
+
+    cfg = load_config()
+    want = args.blid or cfg.get("blid")
+    for blid, r in robots.items():
+        print(f"robot \"{r.get('name')}\" sku={r.get('sku')} sw={r.get('softwareVer')} blid={blid}")
+    pick = want if want in robots else (next(iter(robots)) if len(robots) == 1 else None)
+    if pick is None:
+        sys.exit("several robots; run again with --blid <one of the above>")
+    cfg.update({"blid": pick, "password": robots[pick].get("password")})
+    if robots[pick].get("name"):
+        cfg["name"] = robots[pick]["name"]
+    save_config(cfg)
+    print(f"saved blid/password of \"{robots[pick].get('name')}\" to {CONFIG_PATH}")
 
 
 # --------------------------------------------------------------------------
@@ -707,6 +780,12 @@ def main(argv=None) -> None:
     pw.add_argument("--port", type=int, default=MQTT_PORT)
     pw.add_argument("-y", "--yes", action="store_true", help="don't wait for Enter")
     pw.set_defaults(func=cmd_password)
+
+    cp = sub.add_parser("cloud-password", help="get blid/password via iRobot account login")
+    cp.add_argument("--email")
+    cp.add_argument("--blid", help="pick this robot if the account has several")
+    cp.add_argument("--country", default="JP", help="country code for endpoint discovery (default JP)")
+    cp.set_defaults(func=cmd_cloud_password)
 
     def conn(sp):
         sp.add_argument("--ip")

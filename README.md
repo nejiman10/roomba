@@ -39,9 +39,17 @@ IP と BLID が `~/.config/roomba-raw/config.json` に保存されます。
 python roomba_raw.py password
 ```
 
-`password only available from the iRobot cloud` と出た場合は、
-[dorita980 の get-roomba-password-cloud](https://github.com/koalazak/dorita980) で取得し、
-`--password` で渡すか config.json に書いてください。
+`password only available from the iRobot cloud` と出た場合（Combo j7 はこちらのことが多い）は、
+iRobot アプリのアカウントでログインして取得します。
+
+```sh
+python roomba_raw.py cloud-password
+# iRobot account email / password を聞かれます
+```
+
+[dorita980](https://github.com/koalazak/dorita980) の get-roomba-password-cloud と同じ手順で、
+クラウドにログインして BLID とローカルパスワードを受け取り、config.json に保存します。
+アカウントのパスワードは保存しません。ログインできるのはこの1回だけで、以降の記録はローカル通信のみです。
 
 ### 3. 水拭き関連の値をライブで見る
 
