@@ -116,6 +116,23 @@ python roomba_raw.py diag logs/2026-12-12.jsonl
 レポートには、水拭き関連フィールドの変化タイムライン、最終状態、走行軌跡（`pose` が届く場合）、
 受信した全フィールドが入ります。
 
+## 本体ブラックボックス（`bbpause` など）
+
+ロボットは数分おきの全状態送信の中に、本体の累積カウンタを含めています。
+
+- `bbpause.pauses`: 直近10回の一時停止理由（エラーコードのリングバッファ）。1008 = モップアームのアクチュエーター停止
+- `bbrun` / `bbmssn` / `bbrstinfo` / `bbchg` / `bbswitch`: 各種累積カウンタ（ミッション終了時に更新されるものが多い）
+
+```sh
+python roomba_raw.py snapshot -o logs/before.json   # 清掃前の全状態
+# 清掃（record か send -o で記録）
+python roomba_raw.py snapshot -o logs/after.json    # 帰還後の全状態
+python roomba_raw.py diag logs/xxx.jsonl            # 記録中の変化（「本体ブラックボックスの変化」）
+```
+
+`diag` はリングバッファの押し出しを考慮して、新しく追加されたコードを表示します。
+時刻は「変化を受信した時刻」で、実際に起きた時刻とは限りません。
+
 ## 水拭きのみで動かす（`send`）
 
 このコマンドだけはロボットに指令を送ります（送信前に確認が出ます）。

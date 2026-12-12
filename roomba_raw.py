@@ -12,6 +12,7 @@ Subcommands:
   record     save every MQTT message to a JSONL file
   report     turn a JSONL recording into an HTML report
   send       start a mop-only job / pause / resume / dock (asks before sending)
+  snapshot   save the full current state (incl. black-box counters) to JSON
   diag       quick text check: did it really mop? (tank level etc.)
 
 Only needs Python 3.9+ and paho-mqtt (pip install paho-mqtt).
@@ -63,7 +64,17 @@ MOP_FIELDS = [
     "dock",
     "lastCommand",
     "batPct",
+    # robot's own "black box" counters. bbpause.pauses = last 10 pause
+    # reasons (ring buffer, error codes such as 1008 = mop arm stalled)
+    "bbpause",
+    "bbrun",
+    "bbrstinfo",
+    "bbmssn",
+    "cleanMissionStatus.nMssn",
+    "cleanMissionStatus.missionId",
 ]
+
+BLACKBOX_FIELDS = ["bbpause", "bbrun", "bbrstinfo", "bbmssn", "bbchg", "bbswitch"]  # bbsys/bbnav change all the time
 
 
 # --------------------------------------------------------------------------
@@ -402,7 +413,7 @@ def cmd_watch(args) -> None:
         deep_merge(state, rep)
         if "lastCommand" in rep:
             remember_start(state)
-        stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3]
         if args.all:
             print(f"{stamp} {fmt(rep)}")
         for f in fields:
@@ -492,7 +503,7 @@ def cmd_send(args) -> None:
         deep_merge(state, rep)
         if not sent["done"]:
             return
-        stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3]
         for f in MOP_FIELDS:
             v = get_path(state, f)
             if v is not None and (f not in last or last[f] != v):
@@ -754,6 +765,64 @@ def diagnose_lift(path: Path) -> list[tuple[str, str, str]]:
     return out
 
 
+def _dict_diff(old, new) -> str:
+    if isinstance(old, dict) and isinstance(new, dict):
+        parts = [f"{k}: {fmt(old.get(k))}→{fmt(new.get(k))}" for k in sorted(set(old) | set(new))
+                 if old.get(k) != new.get(k)]
+        return ", ".join(parts) or "(同じ)"
+    return f"{fmt(old)} → {fmt(new)}"
+
+
+def diagnose_blackbox(path: Path) -> list[tuple[str, str, str]]:
+    """Changes of the robot's black-box counters during the recording.
+
+    The robot only sends these in its full-state bursts (on connect and
+    every minute or so), so the time shown is when the change was first
+    SEEN, not when it happened."""
+    first: dict = {}
+    last: dict = {}
+    events = []
+    for rec in load_recording(path):
+        rep = reported_of(rec.get("json"))
+        if rep is None:
+            continue
+        for k in BLACKBOX_FIELDS:
+            if k not in rep:
+                continue
+            v = rep[k]
+            if k not in first:
+                first[k] = v
+            elif last.get(k) != v:
+                events.append((rec.get("ts"), k, last.get(k), v))
+            last[k] = v
+    out = []
+    t = lambda ts: datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3] if ts else "-"
+    if "bbpause" in first:
+        p0 = (first["bbpause"] or {}).get("pauses") or []
+        p1 = (last["bbpause"] or {}).get("pauses") or []
+        n0, n1 = p0.count(1008), p1.count(1008)
+        out.append(("NG" if 1008 in p1 else "OK", "bbpause.pauses（直近10回の一時停止理由）",
+                    f"開始時 {p0} → 終了時 {p1}。1008(モップアーム停止) {n0}件→{n1}件"))
+        for ts, k, o, n in events:
+            if k == "bbpause":
+                old = (o or {}).get("pauses") or []
+                new = (n or {}).get("pauses") or []
+                # ring buffer: find what was pushed in
+                added = new
+                for shift in range(len(old) + 1):
+                    if old[shift:] == new[:len(old) - shift]:
+                        added = new[len(old) - shift:]
+                        break
+                out.append(("NG" if 1008 in added else "??", f"bbpause 変化を受信 {t(ts)}",
+                            f"新しく記録: {added}" + (" ← 1008 モップアーム停止" if 1008 in added else "")))
+    else:
+        out.append(("??", "bbpause", "届いていません（記録時間が短すぎる可能性）"))
+    for ts, k, o, n in events:
+        if k != "bbpause":
+            out.append(("??", f"{k} 変化を受信 {t(ts)}", _dict_diff(o, n)))
+    return out
+
+
 def diagnose_mop(path: Path) -> list[tuple[str, str, str]]:
     """Check whether mopping was really happening. Returns (status, item, detail).
 
@@ -886,6 +955,9 @@ def cmd_report(args) -> None:
     lift_rows = "".join(
         f'<tr><td style="color:{colors[s_]};font-weight:bold">{s_}</td><td>{_esc(i)}</td><td>{_esc(d)}</td></tr>'
         for s_, i, d in diagnose_lift(path))
+    bb_rows = "".join(
+        f'<tr><td style="color:{colors[s_]};font-weight:bold">{s_}</td><td>{_esc(i)}</td><td>{_esc(d)}</td></tr>'
+        for s_, i, d in diagnose_blackbox(path))
     mop_keys = [k for k in a["keys"] if any(w in k.lower() for w in ("pad", "mop", "tank", "wet", "lid", "scrub", "rank", "water"))]
     html = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -899,6 +971,7 @@ pose {len(a['poses'])}点 / 変化 {len(a['changes'])}件</p>
 <h2>水拭き診断</h2><table><tr><th>判定</th><th>項目</th><th>内容</th></tr>{diag_rows}</table>
 <p class=small>tankLvl の分解能が粗い（満タン付近で変化しない）可能性もあるので、掃除前後にタンクの水量を目視・計量して照合するのが確実です。</p>
 <h2>モップを下ろさなかった理由の手がかり</h2><table><tr><th>判定</th><th>項目</th><th>内容</th></tr>{lift_rows}</table>
+<h2>本体ブラックボックスの変化</h2><table><tr><th>判定</th><th>項目</th><th>内容</th></tr>{bb_rows}</table>
 <h2>水拭き関連っぽいキー（実際に届いたもの）</h2><p>{_esc(', '.join(mop_keys)) or 'なし'}</p>
 <h2>最終状態（水拭き関連）</h2><table>{summary}</table>
 <h2>変化タイムライン</h2><table><tr><th>時刻</th><th>フィールド</th><th>前</th><th>後</th></tr>{rows}</table>
@@ -911,12 +984,42 @@ pose {len(a['poses'])}点 / 変化 {len(a['changes'])}件</p>
     print(f"wrote {out}")
 
 
+def cmd_snapshot(args) -> None:
+    """Save the robot's full current state (one merged JSON) and exit."""
+    state: dict = {}
+    got = {"t": None}
+
+    def handle(ts, topic, raw):
+        rep = reported_of(decode(raw))
+        if rep:
+            deep_merge(state, rep)
+            if len(rep) > 15:
+                got["t"] = got["t"] or time.time()
+
+    def tick(client):
+        return got["t"] is not None and time.time() - got["t"] > 3
+
+    if not getattr(args, "duration", 0):
+        args.duration = 30
+    run_mqtt(args, handle, tick)
+    out = Path(args.out or f"snapshot-{datetime.now():%Y%m%d-%H%M%S}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"saved": datetime.now().isoformat(), "reported": state}, indent=1, ensure_ascii=False))
+    print(f"saved {len(state)} keys to {out}")
+    bp = (state.get("bbpause") or {}).get("pauses")
+    if bp is not None:
+        print(f"bbpause.pauses = {bp}  (1008 x{bp.count(1008)})")
+
+
 def cmd_diag(args) -> None:
     print("== 水拭きできていたか ==")
     for status, item, detail in diagnose_mop(Path(args.file)):
         print(f"[{status}] {item}: {detail}")
     print("== モップを下ろさなかった理由の手がかり ==")
     for status, item, detail in diagnose_lift(Path(args.file)):
+        print(f"[{status}] {item}: {detail}")
+    print("== 本体ブラックボックスの変化 ==")
+    for status, item, detail in diagnose_blackbox(Path(args.file)):
         print(f"[{status}] {item}: {detail}")
 
 
@@ -983,6 +1086,11 @@ def main(argv=None) -> None:
     rp.add_argument("file")
     rp.add_argument("-o", "--out")
     rp.set_defaults(func=cmd_report)
+
+    sn = sub.add_parser("snapshot", help="save the robot's full current state to a JSON file")
+    conn(sn)
+    sn.add_argument("-o", "--out")
+    sn.set_defaults(func=cmd_snapshot)
 
     dg = sub.add_parser("diag", help="check if mopping really happened in a recording")
     dg.add_argument("file")
