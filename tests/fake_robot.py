@@ -3,7 +3,7 @@
 
 Serves UDP discovery on 5678, the password request and a minimal MQTT 3.1.1
 broker over TLS on the given port. After SUBSCRIBE it plays a short mopping
-mission as shadow updates. Usage: fake_robot.py CERT KEY [PORT]
+mission as shadow updates. Usage: fake_robot.py CERT KEY [PORT] [ok|carpet]
 """
 
 import json
@@ -82,7 +82,13 @@ def shadow(rep):
     return json.dumps({"state": {"reported": rep}}).encode()
 
 
+SCENARIO = "ok"
+
+
 def mission():
+    if SCENARIO == "carpet":
+        yield from mission_carpet()
+        return
     yield {"detectedPad": "reusable", "padWetness": {"disposable": 2, "reusable": 2},
            "rankOverlap": 67, "tankLvl": 100, "lidOpen": False, "tankPresent": True,
            "mopReady": {"tankPresent": True, "lidClosed": True}, "batPct": 100,
@@ -93,6 +99,22 @@ def mission():
     for i in range(1, 30):
         yield {"pose": {"theta": i * 10, "point": {"x": (i % 6) * 300, "y": (i // 6) * 250}},
                "tankLvl": 100 - i * 2}
+    yield {"cleanMissionStatus": {"phase": "hmPostMsn"}}
+
+
+def mission_carpet():
+    """App shows mopping, robot vacuums only because carpet detection failed."""
+    yield {"detectedPad": "reusable", "padWetness": {"disposable": 2, "reusable": 2},
+           "tankLvl": 100, "lidOpen": False, "tankPresent": True,
+           "mopReady": {"tankPresent": True, "lidClosed": True},
+           "cleanMissionStatus": {"cycle": "none", "phase": "charge", "notReady": 0, "error": 0}}
+    yield {"cleanMissionStatus": {"cycle": "clean", "phase": "run", "operatingMode": 6},
+           "lastCommand": {"command": "start", "initiator": "rmtApp", "operatingMode": 6,
+                           "regions": [{"region_id": "3", "type": "rid", "params": {"operatingMode": 6, "padWetness": {"reusable": 2}}},
+                                       {"region_id": "5", "type": "rid", "params": {"operatingMode": 2}}]}}
+    yield {"cleanMissionStatus": {"error": 1011, "operatingMode": 2}}
+    for i in range(1, 10):
+        yield {"pose": {"theta": 0, "point": {"x": i * 100, "y": 0}}}
     yield {"cleanMissionStatus": {"phase": "hmPostMsn"}}
 
 
@@ -135,7 +157,9 @@ def handle(conn):
 
 def main():
     cert, key = sys.argv[1], sys.argv[2]
+    global SCENARIO
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 8883
+    SCENARIO = sys.argv[4] if len(sys.argv) > 4 else "ok"
     threading.Thread(target=udp_discovery, daemon=True).start()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)

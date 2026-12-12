@@ -416,6 +416,122 @@ def analyse(path: Path) -> dict:
             "last": last_ts, "keys": sorted(seen_keys), "other_topics": other_topics}
 
 
+# Codes that explain why a Combo might not lower / use its mop. Wording is
+# based on the iRobot Classic app's own strings (as extracted by the
+# roombapy-prime project, vendor_errors_classic.json), translated.
+NOT_READY_MOP = {
+    31: "タンクの水が少ない（満タンにしてから開始してください）",
+    32: "フタが開いている",
+    34: "パッドを認識できない",
+    35: "パッドを認識できない",
+    72: "タンクの水漏れ検知",
+    73: "水位センサー異常 (Error 1015)",
+    74: "水位センサー異常 (Error 1014)",
+    271: "カーペット検知の異常 → カーペットを拭かないよう吸引のみに切替わることがある（再起動でリセット）",
+}
+ERROR_MOP = {
+    35: "パッド未装着で水拭き不可",
+    37: "タンクの水が少なくなった（給水して再開）",
+    45: "フタが開いている",
+    52: "パッドが汚れすぎて続行不可",
+    73: "パッドの種類が変わった",
+    1007: "モップアームの不具合 (Error 1007)",
+    1008: "モップアームが引っかかって動かない (Error 1008)",
+    1011: "カーペット検知の異常 → 吸引のみに切替わることがある (Error 1011)",
+    1013: "タンクの水漏れ検知 (Error 1013)",
+    1014: "水位センサー異常 (Error 1014)",
+    1015: "水位センサー異常 (Error 1015)",
+}
+
+
+def _mop_bit(m) -> bool | None:
+    return bool(m & 4) if isinstance(m, int) else None
+
+
+def diagnose_lift(path: Path) -> list[tuple[str, str, str]]:
+    """Look for reasons the mop was not lowered: refusal/error codes, the
+    command the app sent (per room), and mode changes during the run."""
+    state: dict = {}
+    codes: dict[tuple[str, int], float] = {}
+    op_changes = []  # (ts, old, new) during run
+    prev_op = None
+    floor_keys: dict[str, object] = {}
+    for rec in load_recording(path):
+        rep = reported_of(rec.get("json"))
+        if rep is None:
+            continue
+        deep_merge(state, rep)
+        ts = rec.get("ts")
+        cms = state.get("cleanMissionStatus") or {}
+        for kind in ("error", "notReady"):
+            c = cms.get(kind)
+            if isinstance(c, int) and c and (kind, c) not in codes:
+                codes[(kind, c)] = ts
+        for k in rep:
+            if any(w in k.lower() for w in ("carpet", "floor", "arm", "lift")):
+                floor_keys[k] = rep[k]
+        if cms.get("phase") == "run":
+            op = cms.get("operatingMode")
+            if prev_op is not None and op != prev_op:
+                op_changes.append((ts, prev_op, op))
+            prev_op = op
+    out = []
+    t = lambda ts: datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "-"
+
+    # 1. refusal / error codes
+    hit = False
+    for (kind, c), ts in sorted(codes.items(), key=lambda x: x[1] or 0):
+        table = NOT_READY_MOP if kind == "notReady" else ERROR_MOP
+        if c in table:
+            out.append(("NG", f"{kind}={c} ({t(ts)})", table[c]))
+            hit = True
+        else:
+            out.append(("??", f"{kind}={c} ({t(ts)})", "水拭きと直接関係ないコード（README参照）"))
+    if not codes:
+        out.append(("OK", "エラー / 開始拒否コード", "記録中は出ていません"))
+
+    # 2. what the app actually asked for
+    lc = state.get("lastCommand")
+    if isinstance(lc, dict):
+        top_op = lc.get("operatingMode")
+        top_wet = lc.get("padWetness")
+        if top_op is not None:
+            mop = _mop_bit(top_op)
+            out.append(("OK" if mop else "NG", "lastCommand.operatingMode（アプリの指令）",
+                        f"{top_op}" + ("" if mop else " → 指令の時点で水拭きが含まれていない")))
+        regions = lc.get("regions") if isinstance(lc.get("regions"), list) else []
+        for r in regions:
+            if not isinstance(r, dict):
+                continue
+            params = r.get("params") if isinstance(r.get("params"), dict) else {}
+            rid = r.get("region_id") or r.get("id") or "?"
+            rop = params.get("operatingMode", top_op)
+            rwet = params.get("padWetness", top_wet)
+            bad = (_mop_bit(rop) is False)
+            out.append(("NG" if bad else "OK", f"部屋 {rid} の指令",
+                        f"operatingMode={rop} padWetness={fmt(rwet)}"
+                        + (" → この部屋は吸引のみの指令" if bad else "")))
+        if top_op is None and not regions:
+            out.append(("??", "lastCommand", fmt(lc)[:300]))
+    else:
+        out.append(("??", "lastCommand", "届いていません（掃除開始前から記録すると取れます）"))
+
+    # 3. mode flips during the run
+    for ts, old, new in op_changes:
+        lost = _mop_bit(old) and _mop_bit(new) is False
+        out.append(("NG" if lost else "OK", f"掃除中のモード変化 ({t(ts)})",
+                    f"{old} → {new}" + (" → 途中で水拭きをやめた" if lost else "")))
+
+    for k, v in floor_keys.items():
+        out.append(("??", f"関連しそうなキー {k}", fmt(v)[:300]))
+
+    if not hit and not any(s == "NG" for s, *_ in out):
+        out.append(("??", "まとめ", "生データ上は理由が見当たりません。マップ上のカーペット領域"
+                    "（アプリの地図編集）や部屋ごとの『吸引のみ』設定はクラウド側にあり、"
+                    "ローカルMQTTには出ないことがあります。"))
+    return out
+
+
 def diagnose_mop(path: Path) -> list[tuple[str, str, str]]:
     """Check whether mopping was really happening. Returns (status, item, detail).
 
@@ -535,6 +651,9 @@ def cmd_report(args) -> None:
     diag_rows = "".join(
         f'<tr><td style="color:{colors[s_]};font-weight:bold">{s_}</td><td>{_esc(i)}</td><td>{_esc(d)}</td></tr>'
         for s_, i, d in diagnose_mop(path))
+    lift_rows = "".join(
+        f'<tr><td style="color:{colors[s_]};font-weight:bold">{s_}</td><td>{_esc(i)}</td><td>{_esc(d)}</td></tr>'
+        for s_, i, d in diagnose_lift(path))
     mop_keys = [k for k in a["keys"] if any(w in k.lower() for w in ("pad", "mop", "tank", "wet", "lid", "scrub", "rank", "water"))]
     html = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -547,6 +666,7 @@ details{{margin:8px 0}}td:first-child{{white-space:nowrap}}</style></head><body>
 pose {len(a['poses'])}点 / 変化 {len(a['changes'])}件</p>
 <h2>水拭き診断</h2><table><tr><th>判定</th><th>項目</th><th>内容</th></tr>{diag_rows}</table>
 <p class=small>tankLvl の分解能が粗い（満タン付近で変化しない）可能性もあるので、掃除前後にタンクの水量を目視・計量して照合するのが確実です。</p>
+<h2>モップを下ろさなかった理由の手がかり</h2><table><tr><th>判定</th><th>項目</th><th>内容</th></tr>{lift_rows}</table>
 <h2>水拭き関連っぽいキー（実際に届いたもの）</h2><p>{_esc(', '.join(mop_keys)) or 'なし'}</p>
 <h2>最終状態（水拭き関連）</h2><table>{summary}</table>
 <h2>変化タイムライン</h2><table><tr><th>時刻</th><th>フィールド</th><th>前</th><th>後</th></tr>{rows}</table>
@@ -560,7 +680,11 @@ pose {len(a['poses'])}点 / 変化 {len(a['changes'])}件</p>
 
 
 def cmd_diag(args) -> None:
+    print("== 水拭きできていたか ==")
     for status, item, detail in diagnose_mop(Path(args.file)):
+        print(f"[{status}] {item}: {detail}")
+    print("== モップを下ろさなかった理由の手がかり ==")
+    for status, item, detail in diagnose_lift(Path(args.file)):
         print(f"[{status}] {item}: {detail}")
 
 
