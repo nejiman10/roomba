@@ -1,0 +1,117 @@
+# roomba-raw
+
+ルンバ（Roomba Combo j7 / 型番 RCA-Y1 など）のローカルMQTTから生データを読むツールです。
+ロボットへは何も送信しない（読み取り専用）ので、設定や動作を変えることはありません。
+Android の Termux で動かすことを想定しています。
+
+## 仕組み
+
+i/j シリーズのルンバは、自宅Wi-Fi上で MQTT（TLS, ポート8883）を待ち受けています。
+ユーザー名は BLID（ロボットID）、パスワードはロボットから一度だけ取り出せるローカルパスワードです。
+接続すると `$aws/things/<BLID>/shadow/update` に状態の差分JSONが流れてきます。
+
+## Termux でのセットアップ
+
+```sh
+pkg update && pkg install python git
+pip install paho-mqtt
+git clone https://github.com/nejiman10/roomba && cd roomba
+```
+
+スマホはロボットと同じWi-Fiにつないでおいてください。
+
+### 1. ロボットを探す
+
+```sh
+python roomba_raw.py discover
+```
+
+IP と BLID が `~/.config/roomba-raw/config.json` に保存されます。
+見つからない場合はルーターの管理画面などでIPを調べ、`--ip 192.168.x.x` を付けて実行してください。
+
+### 2. ローカルパスワードを取る（初回のみ）
+
+1. ロボットをドックに載せた状態にする
+2. **HOME ボタンを約2秒長押し**し、音が鳴ったら離す
+3. すぐに次を実行して Enter
+
+```sh
+python roomba_raw.py password
+```
+
+`password only available from the iRobot cloud` と出た場合は、
+[dorita980 の get-roomba-password-cloud](https://github.com/koalazak/dorita980) で取得し、
+`--password` で渡すか config.json に書いてください。
+
+### 3. 水拭き関連の値をライブで見る
+
+```sh
+python roomba_raw.py watch          # 変化した値だけ表示
+python roomba_raw.py watch --pose   # 座標も表示
+python roomba_raw.py watch --all    # 届いたメッセージを全部表示
+```
+
+### 4. 掃除1回ぶんを記録してレポートにする
+
+```sh
+termux-wake-lock                     # 画面オフでも止まらないように
+python roomba_raw.py record -o logs/2026-12-12.jsonl
+# アプリから水拭き掃除を開始し、終わったら Ctrl+C
+python roomba_raw.py report logs/2026-12-12.jsonl
+termux-open logs/2026-12-12.html     # ブラウザで開く
+```
+
+ターミナルだけで素早く確認するなら:
+
+```sh
+python roomba_raw.py diag logs/2026-12-12.jsonl
+```
+
+### 「水拭き中と表示されるのに濡れていない」の確認方法
+
+`diag` とレポート冒頭の「水拭き診断」で、掃除中（`phase=run`）について次を判定します。
+
+- `operatingMode` に水拭きビット(4)が立っているか … ロボット自身が水拭きしているつもりか
+- `detectedPad` … パッドを認識しているか（`invalid` 等ならパッド未検知）
+- `padWetness` … 水量設定が届いているか
+- `tankLvl` が掃除中に減っているか … **実際に水が出たかの物理的な証拠**
+- `mopReady` … タンク・フタの状態
+
+ロボットは水拭きモードなのにタンクが減らない → ポンプ/ノズル詰まりなどハード寄り、
+そもそも水拭きモードになっていない → アプリ表示と実際の指令のずれ、と切り分けられます。
+`tankLvl` の分解能は粗い可能性があるので、掃除前後にタンクの水を計量して照合すると確実です。
+
+レポートには、水拭き関連フィールドの変化タイムライン、最終状態、走行軌跡（`pose` が届く場合）、
+受信した全フィールドが入ります。
+
+## 見ておくと良いフィールド
+
+| フィールド | 意味（コミュニティでの解釈） |
+|---|---|
+| `detectedPad` | 装着を検知したパッド（`reusable`, `invalid`=パッドなし など） |
+| `padWetness` | 水量設定。1=少なめ〜3=多め（`reusable` / `disposable` 別） |
+| `rankOverlap` | 重なり幅（丁寧さ）。25 / 67 / 85 など |
+| `tankLvl`, `tankPresent`, `lidOpen`, `mopReady` | タンク残量・有無・フタ・準備状態 |
+| `cleanMissionStatus.phase` | `run`=掃除中, `hmMidMsn`=途中帰還, `hmPostMsn`=終了帰還, `stuck` など |
+| `cleanMissionStatus.operatingMode` | ビットフラグ。2=吸引, 4=水拭き, 6=両方 |
+| `lastCommand` | 掃除開始時にアプリが送ったパラメータ（水量・部屋など） |
+
+意味はどれも公式ドキュメントではなく、[roombapy](https://github.com/pschmitt/roombapy) や
+[ha_roomba_plus](https://github.com/johnnyh1975/ha_roomba_plus) などの解析結果に基づく推定です。
+
+## 注意
+
+- ロボットは同時に1つのローカル接続しか受け付けないことがあります。Home Assistant 等が接続中なら止めてください。
+- `config.json` にはパスワードが入るので共有しないでください。記録した JSONL にも BLID が含まれます。
+
+## テスト（ロボットなし）
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 1 -subj /CN=roomba
+python tests/fake_robot.py c.pem k.pem 18883 &
+export ROOMBA_RAW_CONFIG=/tmp/fake.json
+python roomba_raw.py discover --ip 127.0.0.1
+python roomba_raw.py password --port 18883 -y
+python roomba_raw.py record --port 18883 --duration 3 -o fake.jsonl
+python roomba_raw.py report fake.jsonl
+```

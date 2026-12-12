@@ -1,0 +1,4 @@
+*.jsonl
+*.html
+__pycache__/
+config.json

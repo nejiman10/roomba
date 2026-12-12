@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Read-only raw data recorder for iRobot Roomba (Combo j7 / RCA-Y1 etc.).
+
+Talks to the robot over its local MQTT interface (TLS, port 8883) and never
+publishes anything, so it cannot change the robot's settings.
+
+Subcommands:
+  discover   find robots on the LAN (UDP broadcast on port 5678)
+  password   fetch the local password (hold HOME on the dock first)
+  watch      print mop-related fields live as they change
+  record     save every MQTT message to a JSONL file
+  report     turn a JSONL recording into an HTML report
+  diag       quick text check: did it really mop? (tank level etc.)
+
+Only needs Python 3.9+ and paho-mqtt (pip install paho-mqtt).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import ssl
+import struct
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+CONFIG_PATH = Path(
+    os.environ.get("ROOMBA_RAW_CONFIG", Path.home() / ".config" / "roomba-raw" / "config.json")
+)
+MQTT_PORT = 8883
+DISCOVERY_PORT = 5678
+
+# Fields that matter when checking mopping behaviour. "a.b" means nested.
+MOP_FIELDS = [
+    "cleanMissionStatus.phase",
+    "cleanMissionStatus.cycle",
+    "cleanMissionStatus.operatingMode",
+    "cleanMissionStatus.mssnM",
+    "cleanMissionStatus.sqft",
+    "cleanMissionStatus.error",
+    "cleanMissionStatus.notReady",
+    "cleanMissionStatus.initiator",
+    "detectedPad",
+    "padWetness",
+    "rankOverlap",
+    "tankLvl",
+    "tankPresent",
+    "lidOpen",
+    "mopReady",
+    "noAutoPasses",
+    "twoPass",
+    "carpetBoost",
+    "vacHigh",
+    "openOnly",
+    "binFull",
+    "dock",
+    "lastCommand",
+    "batPct",
+]
+
+
+# --------------------------------------------------------------------------
+# config / tls helpers
+
+
+def load_config() -> dict:
+    if CONFIG_PATH.exists():
+        return json.loads(CONFIG_PATH.read_text())
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+    try:
+        CONFIG_PATH.chmod(0o600)
+    except OSError:
+        pass
+
+
+def tls_context() -> ssl.SSLContext:
+    """The robot uses a self-signed cert and old ciphers; be permissive."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.set_ciphers("DEFAULT:!DH:@SECLEVEL=0")
+    except ssl.SSLError:
+        ctx.set_ciphers("DEFAULT:!DH")
+    ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+    return ctx
+
+
+def resolve(args) -> tuple[str, str, str]:
+    cfg = load_config()
+    ip = getattr(args, "ip", None) or cfg.get("ip")
+    blid = getattr(args, "blid", None) or cfg.get("blid")
+    pw = getattr(args, "password", None) or cfg.get("password")
+    missing = [n for n, v in (("ip", ip), ("blid", blid), ("password", pw)) if not v]
+    if missing:
+        sys.exit(
+            f"missing {', '.join(missing)}. Run `discover` and `password` first, "
+            f"or pass --ip/--blid/--password."
+        )
+    return ip, blid, pw
+
+
+def get_path(d: dict, dotted: str):
+    cur = d
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def deep_merge(dst: dict, src: dict) -> None:
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+
+
+def reported_of(payload) -> dict | None:
+    """Extract the 'reported' dict from a shadow update payload."""
+    if isinstance(payload, dict):
+        st = payload.get("state")
+        if isinstance(st, dict) and isinstance(st.get("reported"), dict):
+            return st["reported"]
+    return None
+
+
+# --------------------------------------------------------------------------
+# discover
+
+
+def cmd_discover(args) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.settimeout(0.5)
+    target = args.ip or "255.255.255.255"
+    for _ in range(5):
+        sock.sendto(b"irobotmcs", (target, DISCOVERY_PORT))
+    found = {}
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        try:
+            data, addr = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        if data == b"irobotmcs":
+            continue  # our own broadcast echoed back
+        try:
+            info = json.loads(data.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        host = info.get("hostname", "")
+        if "-" not in host:
+            continue
+        info["blid"] = host.split("-", 1)[1]
+        found[info.get("mac", addr[0])] = info
+    if not found:
+        print("no robot answered. Is the phone on the same Wi-Fi (2.4GHz/same subnet)?")
+        return
+    for info in found.values():
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    if len(found) == 1 or args.save:
+        info = next(iter(found.values()))
+        cfg = load_config()
+        cfg.update({"ip": info.get("ip"), "blid": info["blid"],
+                    "name": info.get("robotname"), "sku": info.get("sku"),
+                    "sw": info.get("sw")})
+        save_config(cfg)
+        print(f"saved ip/blid to {CONFIG_PATH}")
+
+
+# --------------------------------------------------------------------------
+# password
+
+
+def cmd_password(args) -> None:
+    cfg = load_config()
+    ip = args.ip or cfg.get("ip")
+    if not ip:
+        sys.exit("no ip. Run `discover` first or pass --ip.")
+    print("Robot must be on the dock. Hold HOME ~2s until it plays tones, then release.")
+    if not args.yes:
+        input("Press Enter right after the tones... ")
+    raw = b""
+    with socket.create_connection((ip, args.port), timeout=10) as s:
+        with tls_context().wrap_socket(s) as ts:
+            ts.sendall(bytes.fromhex("f005efcc3b2900"))
+            want = 35
+            while len(raw) < want + 2:
+                chunk = ts.recv(1024)
+                if not chunk:
+                    break
+                if chunk == bytes.fromhex("f005efcc3b2903"):
+                    sys.exit("robot says: password only available from the iRobot cloud.")
+                raw += chunk
+                if len(raw) >= 2:
+                    want = raw[1]
+    if len(raw) <= 7:
+        sys.exit("no password received. Hold HOME until the tones and try again.")
+    pw = raw[7:].decode("utf-8", "replace").rstrip("\x00")
+    cfg.update({"ip": ip, "password": pw})
+    if args.blid:
+        cfg["blid"] = args.blid
+    save_config(cfg)
+    print(f"password saved to {CONFIG_PATH}")
+
+
+# --------------------------------------------------------------------------
+# mqtt
+
+
+def make_client(blid: str, password: str):
+    try:
+        import paho.mqtt.client as mqtt
+    except ImportError:
+        sys.exit("paho-mqtt is not installed: pip install paho-mqtt")
+    kwargs = dict(client_id=blid, clean_session=True, protocol=mqtt.MQTTv311)
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        import warnings
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, **kwargs)
+    else:
+        client = mqtt.Client(**kwargs)
+    client.username_pw_set(blid, password)
+    client.tls_set_context(tls_context())
+    client.tls_insecure_set(True)
+    return client
+
+
+def run_mqtt(args, on_payload) -> None:
+    """Connect, subscribe to everything, call on_payload(ts, topic, raw)."""
+    ip, blid, pw = resolve(args)
+    client = make_client(blid, pw)
+    stop = {"flag": False}
+
+    def on_connect(c, userdata, flags, rc):
+        if rc != 0:
+            msg = {4: "bad blid/password", 5: "not authorised"}.get(rc, "")
+            print(f"connect failed rc={rc} {msg}", file=sys.stderr)
+            if rc in (4, 5):
+                stop["flag"] = True
+            return
+        print(f"connected to {ip}", file=sys.stderr)
+        c.subscribe("#", qos=0)
+
+    def on_disconnect(c, userdata, rc):
+        if rc != 0:
+            print(f"disconnected rc={rc}, reconnecting...", file=sys.stderr)
+
+    def on_message(c, userdata, m):
+        on_payload(time.time(), m.topic, bytes(m.payload))
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    client.reconnect_delay_set(1, 30)
+
+    def _sig(*_):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+    client.connect_async(ip, args.port, keepalive=60)
+    client.loop_start()
+    end = time.time() + args.duration if getattr(args, "duration", 0) else None
+    try:
+        while not stop["flag"] and (end is None or time.time() < end):
+            time.sleep(0.2)
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+
+def decode(raw: bytes):
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def fmt(v) -> str:
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+
+
+# --------------------------------------------------------------------------
+# watch
+
+
+def cmd_watch(args) -> None:
+    state: dict = {}
+    last: dict = {}
+    fields = MOP_FIELDS + (args.field or [])
+
+    def handle(ts, topic, raw):
+        rep = reported_of(decode(raw))
+        if rep is None:
+            if args.all:
+                print(f"{datetime.fromtimestamp(ts):%H:%M:%S} [{topic}] {raw[:300]!r}")
+            return
+        deep_merge(state, rep)
+        stamp = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        if args.all:
+            print(f"{stamp} {fmt(rep)}")
+        for f in fields:
+            v = get_path(state, f)
+            if v is None:
+                continue
+            if f not in last or last[f] != v:
+                print(f"{stamp} {f} = {fmt(v)}" + ("" if f not in last else f"   (was {fmt(last[f])})"))
+                last[f] = v
+        if "pose" in rep and args.pose:
+            print(f"{stamp} pose = {fmt(rep['pose'])}")
+        sys.stdout.flush()
+
+    run_mqtt(args, handle)
+
+
+# --------------------------------------------------------------------------
+# record
+
+
+def cmd_record(args) -> None:
+    resolve(args)  # fail early before creating a file
+    out = Path(args.out or f"roomba-{datetime.now():%Y%m%d-%H%M%S}.jsonl")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    n = {"msgs": 0}
+    fh = out.open("a", encoding="utf-8")
+    print(f"recording to {out} (Ctrl+C to stop)", file=sys.stderr)
+    state: dict = {}
+
+    def handle(ts, topic, raw):
+        obj = decode(raw)
+        rec = {"ts": round(ts, 3), "topic": topic}
+        if obj is not None:
+            rec["json"] = obj
+        else:
+            rec["raw"] = raw.decode("latin-1")
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fh.flush()
+        n["msgs"] += 1
+        rep = reported_of(obj)
+        if rep:
+            deep_merge(state, rep)
+        if not args.quiet:
+            phase = get_path(state, "cleanMissionStatus.phase")
+            print(f"\r{n['msgs']} msgs  phase={phase}  pad={state.get('detectedPad')}  "
+                  f"wet={fmt(state.get('padWetness'))}  tank={state.get('tankLvl')}   ",
+                  end="", file=sys.stderr)
+
+    try:
+        run_mqtt(args, handle)
+    finally:
+        fh.close()
+        print(f"\nsaved {n['msgs']} messages to {out}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# report
+
+
+def load_recording(path: Path):
+    for line in path.open(encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+
+def analyse(path: Path) -> dict:
+    state: dict = {}
+    changes = []  # (ts, field, old, new)
+    poses = []  # (ts, x, y, theta, phase, opmode)
+    last: dict = {}
+    first_ts = last_ts = None
+    seen_keys: set[str] = set()
+    other_topics: dict[str, int] = {}
+    for rec in load_recording(path):
+        ts = rec.get("ts")
+        first_ts = ts if first_ts is None else first_ts
+        last_ts = ts
+        rep = reported_of(rec.get("json"))
+        if rep is None:
+            other_topics[rec.get("topic", "?")] = other_topics.get(rec.get("topic", "?"), 0) + 1
+            continue
+        seen_keys.update(rep.keys())
+        deep_merge(state, rep)
+        for f in MOP_FIELDS:
+            v = get_path(state, f)
+            if v is None:
+                continue
+            if f not in last or last[f] != v:
+                changes.append((ts, f, last.get(f), v))
+                last[f] = v
+        pose = rep.get("pose")
+        if isinstance(pose, dict) and isinstance(pose.get("point"), dict):
+            p = pose["point"]
+            poses.append((ts, p.get("x"), p.get("y"), pose.get("theta"),
+                          get_path(state, "cleanMissionStatus.phase"),
+                          get_path(state, "cleanMissionStatus.operatingMode")))
+    return {"state": state, "changes": changes, "poses": poses, "first": first_ts,
+            "last": last_ts, "keys": sorted(seen_keys), "other_topics": other_topics}
+
+
+def diagnose_mop(path: Path) -> list[tuple[str, str, str]]:
+    """Check whether mopping was really happening. Returns (status, item, detail).
+
+    status is OK / NG / ?? . The main physical evidence is the water tank:
+    if the robot claims to be mopping but tankLvl never drops, no water left
+    the tank.
+    """
+    state: dict = {}
+    run_samples = []  # (ts, opmode, tankLvl, detectedPad, padWetness)
+    for rec in load_recording(path):
+        rep = reported_of(rec.get("json"))
+        if rep is None:
+            continue
+        deep_merge(state, rep)
+        if get_path(state, "cleanMissionStatus.phase") == "run":
+            run_samples.append((rec.get("ts"),
+                                get_path(state, "cleanMissionStatus.operatingMode"),
+                                state.get("tankLvl"), state.get("detectedPad"),
+                                state.get("padWetness")))
+    out = []
+    if not run_samples:
+        return [("??", "掃除中(phase=run)の記録", "なし。掃除の開始前から記録してください。")]
+    dur = (run_samples[-1][0] - run_samples[0][0]) / 60
+    out.append(("OK", "掃除中の記録", f"{len(run_samples)}件 / 約{dur:.1f}分"))
+
+    modes = sorted({m for _, m, *_ in run_samples if isinstance(m, int)})
+    if not modes:
+        out.append(("??", "operatingMode", "届いていません（このファームでは未対応の可能性）"))
+    else:
+        mop = [m for m in modes if m & 4]
+        out.append(("OK" if mop else "NG", "operatingMode（4のビット=水拭き）",
+                    f"観測値 {modes}" + ("" if mop else " → ロボット自身が水拭きモードと言っていない")))
+
+    pads = sorted({str(p) for *_, p, _ in run_samples if p is not None})
+    if pads:
+        bad = [p for p in pads if p in ("invalid", "noPad", "padPlate")]
+        out.append(("NG" if bad else "OK", "detectedPad（パッド検知）", ", ".join(pads)
+                    + (" → パッドを認識していない時間あり" if bad else "")))
+    else:
+        out.append(("??", "detectedPad", "届いていません"))
+
+    wets = sorted({fmt(w) for *_, w in run_samples if w is not None})
+    out.append(("OK" if wets else "??", "padWetness（水量設定）", ", ".join(wets) or "届いていません"))
+
+    tanks = [t for _, _, t, _, _ in run_samples if isinstance(t, (int, float))]
+    if len(tanks) >= 2:
+        drop = tanks[0] - tanks[-1]
+        lo, hi = min(tanks), max(tanks)
+        if drop > 0:
+            out.append(("OK", "tankLvl（タンク残量）の減少",
+                        f"{tanks[0]} → {tanks[-1]}（{drop}減少, 最小{lo} 最大{hi}）"))
+        else:
+            out.append(("NG", "tankLvl（タンク残量）の減少",
+                        f"{tanks[0]} → {tanks[-1]}（減っていない）→ 水が出ていない可能性が高い"))
+    else:
+        out.append(("??", "tankLvl", "掃除中の値が足りません"))
+
+    mr = state.get("mopReady")
+    if isinstance(mr, dict):
+        flags = [k for k, v in mr.items() if (k in ("tankPresent", "lidClosed") and v is False)
+                 or (k not in ("tankPresent", "lidClosed") and v is True)]
+        out.append(("NG" if flags else "OK", "mopReady", fmt(mr)))
+    return out
+
+
+def _esc(s) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+PHASE_COLORS = {"run": "#2563eb", "hmMidMsn": "#f59e0b", "hmPostMsn": "#6b7280",
+                "evac": "#9333ea", "stuck": "#dc2626", "charge": "#16a34a",
+                "pause": "#a3a3a3", "hmUsrDock": "#6b7280"}
+
+
+def pose_svg(poses) -> str:
+    pts = [(x, y, ph) for _, x, y, _, ph, _ in poses if isinstance(x, (int, float)) and isinstance(y, (int, float))]
+    if len(pts) < 2:
+        return "<p>位置(pose)データなし。このファームウェアはposeを送っていない可能性があります。</p>"
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+    span = max(maxx - minx, maxy - miny, 1)
+    size, pad = 600, 20
+    sc = (size - 2 * pad) / span
+
+    def tr(x, y):
+        return pad + (x - minx) * sc, size - pad - (y - miny) * sc
+
+    segs = []
+    for (x1, y1, ph), (x2, y2, _) in zip(pts, pts[1:]):
+        a, b = tr(x1, y1)
+        c, d = tr(x2, y2)
+        col = PHASE_COLORS.get(ph, "#111")
+        segs.append(f'<line x1="{a:.1f}" y1="{b:.1f}" x2="{c:.1f}" y2="{d:.1f}" stroke="{col}" stroke-width="2" stroke-opacity="0.7"/>')
+    sx, sy = tr(*pts[0][:2])
+    legend = " ".join(f'<span style="color:{c}">■ {_esc(k)}</span>' for k, c in PHASE_COLORS.items())
+    return (f'<svg viewBox="0 0 {size} {size}" width="100%" style="max-width:{size}px;border:1px solid #ddd">'
+            + "".join(segs)
+            + f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="6" fill="#16a34a"/></svg>'
+            + f"<p class=small>緑の丸=記録開始位置。線の色=phase。{legend}</p>"
+            + f"<p class=small>範囲: x {minx}〜{maxx}, y {miny}〜{maxy}（単位はロボット内部座標、おおむねmm）</p>")
+
+
+def cmd_report(args) -> None:
+    path = Path(args.file)
+    a = analyse(path)
+    t = lambda ts: datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "-"
+    st = a["state"]
+    rows = "".join(
+        f"<tr><td>{t(ts)}</td><td>{_esc(f)}</td><td>{_esc(fmt(o)) if o is not None else ''}</td>"
+        f"<td><b>{_esc(fmt(n))}</b></td></tr>"
+        for ts, f, o, n in a["changes"])
+    summary = "".join(
+        f"<tr><td>{_esc(f)}</td><td>{_esc(fmt(get_path(st, f)))}</td></tr>"
+        for f in MOP_FIELDS if get_path(st, f) is not None)
+    colors = {"OK": "#16a34a", "NG": "#dc2626", "??": "#a16207"}
+    diag_rows = "".join(
+        f'<tr><td style="color:{colors[s_]};font-weight:bold">{s_}</td><td>{_esc(i)}</td><td>{_esc(d)}</td></tr>'
+        for s_, i, d in diagnose_mop(path))
+    mop_keys = [k for k in a["keys"] if any(w in k.lower() for w in ("pad", "mop", "tank", "wet", "lid", "scrub", "rank", "water"))]
+    html = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Roomba raw report {path.name}</title>
+<style>body{{font-family:sans-serif;margin:12px;line-height:1.4}}table{{border-collapse:collapse;font-size:13px}}
+td,th{{border:1px solid #ddd;padding:3px 6px;vertical-align:top;word-break:break-all}}.small{{font-size:12px;color:#555}}
+details{{margin:8px 0}}td:first-child{{white-space:nowrap}}</style></head><body>
+<h1>Roomba 生データレポート</h1>
+<p class=small>{_esc(path.name)} / {t(a['first'])} 〜 {t(a['last'])} /
+pose {len(a['poses'])}点 / 変化 {len(a['changes'])}件</p>
+<h2>水拭き診断</h2><table><tr><th>判定</th><th>項目</th><th>内容</th></tr>{diag_rows}</table>
+<p class=small>tankLvl の分解能が粗い（満タン付近で変化しない）可能性もあるので、掃除前後にタンクの水量を目視・計量して照合するのが確実です。</p>
+<h2>水拭き関連っぽいキー（実際に届いたもの）</h2><p>{_esc(', '.join(mop_keys)) or 'なし'}</p>
+<h2>最終状態（水拭き関連）</h2><table>{summary}</table>
+<h2>変化タイムライン</h2><table><tr><th>時刻</th><th>フィールド</th><th>前</th><th>後</th></tr>{rows}</table>
+<h2>走行軌跡</h2>{pose_svg(a['poses'])}
+<details><summary>他のトピック</summary><pre>{_esc(json.dumps(a['other_topics'], indent=1, ensure_ascii=False))}</pre></details>
+<details><summary>最終状態（全フィールド）</summary><pre>{_esc(json.dumps(st, indent=1, ensure_ascii=False))}</pre></details>
+</body></html>"""
+    out = Path(args.out or path.with_suffix(".html"))
+    out.write_text(html, encoding="utf-8")
+    print(f"wrote {out}")
+
+
+def cmd_diag(args) -> None:
+    for status, item, detail in diagnose_mop(Path(args.file)):
+        print(f"[{status}] {item}: {detail}")
+
+
+# --------------------------------------------------------------------------
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("discover", help="find robots on the LAN")
+    d.add_argument("--ip", help="ask one IP instead of broadcasting")
+    d.add_argument("--timeout", type=float, default=5)
+    d.add_argument("--save", action="store_true", help="save the first robot even if several answer")
+    d.set_defaults(func=cmd_discover)
+
+    pw = sub.add_parser("password", help="get local password (hold HOME first)")
+    pw.add_argument("--ip")
+    pw.add_argument("--blid")
+    pw.add_argument("--port", type=int, default=MQTT_PORT)
+    pw.add_argument("-y", "--yes", action="store_true", help="don't wait for Enter")
+    pw.set_defaults(func=cmd_password)
+
+    def conn(sp):
+        sp.add_argument("--ip")
+        sp.add_argument("--blid")
+        sp.add_argument("--password")
+        sp.add_argument("--port", type=int, default=MQTT_PORT)
+        sp.add_argument("--duration", type=float, default=0, help="stop after N seconds (0 = until Ctrl+C)")
+
+    w = sub.add_parser("watch", help="print mop-related fields as they change")
+    conn(w)
+    w.add_argument("--all", action="store_true", help="also print every raw message")
+    w.add_argument("--pose", action="store_true", help="also print pose updates")
+    w.add_argument("--field", action="append", help="extra dotted field to watch (repeatable)")
+    w.set_defaults(func=cmd_watch)
+
+    r = sub.add_parser("record", help="record all MQTT messages to JSONL")
+    conn(r)
+    r.add_argument("-o", "--out")
+    r.add_argument("-q", "--quiet", action="store_true")
+    r.set_defaults(func=cmd_record)
+
+    rp = sub.add_parser("report", help="make an HTML report from a recording")
+    rp.add_argument("file")
+    rp.add_argument("-o", "--out")
+    rp.set_defaults(func=cmd_report)
+
+    dg = sub.add_parser("diag", help="check if mopping really happened in a recording")
+    dg.add_argument("file")
+    dg.set_defaults(func=cmd_diag)
+
+    args = p.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
