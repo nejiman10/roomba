@@ -1017,6 +1017,8 @@ def cmd_set(args) -> None:
         rep = reported_of(decode(raw))
         if rep:
             deep_merge(state, rep)
+            if st["sent"] and top in rep:
+                st["fresh"] = True  # the robot re-sent this key after our write
 
     def tick(client):
         if st["done"]:
@@ -1050,8 +1052,11 @@ def cmd_set(args) -> None:
         if now == value:
             print(f"robot now reports {args.key} = {fmt(now)}  (accepted)", file=sys.stderr)
             st["done"] = True
-        elif time.time() - st["sent"] > 20:
-            print(f"robot still reports {args.key} = {fmt(now)} after 20s (ignored / read-only?)", file=sys.stderr)
+        elif st.get("fresh"):
+            print(f"robot re-sent {top} and still reports {args.key} = {fmt(now)} (ignored / read-only)", file=sys.stderr)
+            st["done"] = True
+        elif time.time() - st["sent"] > 240:
+            print(f"robot did not re-send {top} within 4 min; unknown. Check with `snapshot`.", file=sys.stderr)
             st["done"] = True
         return False
 
