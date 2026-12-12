@@ -248,6 +248,8 @@ def cmd_cloud_password(args) -> None:
     cc = args.country.upper()
     disc = _http_json(f"https://disc-prod.iot.irobotapi.com/v1/discover/endpoints?country_code={cc}")
     if "gigya" not in disc and cc != "US":
+        print(f"no login settings for {cc}, falling back to US", file=sys.stderr)
+        cc = "US"
         disc = _http_json("https://disc-prod.iot.irobotapi.com/v1/discover/endpoints?country_code=US")
     gig = disc.get("gigya") or {}
     deps = disc.get("deployments") or {}
@@ -257,6 +259,7 @@ def cmd_cloud_password(args) -> None:
     if not gig.get("api_key") or not gig.get("datacenter_domain") or not http_base:
         sys.exit(f"unexpected discovery answer: {fmt(disc)[:300]}")
 
+    print(f"country={cc} login server=accounts.{gig['datacenter_domain']} api={http_base}", file=sys.stderr)
     form = urllib.parse.urlencode({
         "apiKey": gig["api_key"], "loginID": email, "password": secret,
         "targetEnv": "mobile", "format": "json",
@@ -264,7 +267,12 @@ def cmd_cloud_password(args) -> None:
     g = _http_json(f"https://accounts.{gig['datacenter_domain']}/accounts.login", form,
                    {"Content-Type": "application/x-www-form-urlencoded"})
     if g.get("errorCode", 0) != 0 or not g.get("UID"):
-        sys.exit(f"iRobot login failed: {g.get('errorCode')} {g.get('errorMessage') or ''} {g.get('errorDetails') or ''}")
+        hint = ""
+        if g.get("errorCode") == 403042:
+            hint = ("\n-> email/password was rejected. If you sign in to the iRobot app with Google/Apple/LINE,"
+                    " the account has no password: set one via 'forgot password' in the app, then retry."
+                    "\n-> or try another region: --country US / --country EU")
+        sys.exit(f"iRobot login failed: {g.get('errorCode')} {g.get('errorMessage') or ''} {g.get('errorDetails') or ''}{hint}")
 
     body = json.dumps({
         "app_id": "ANDROID-C7FB240E-DF34-42D7-AE4E-A8C17079A294",
