@@ -470,7 +470,13 @@ def cmd_send(args) -> None:
 
     def build():
         if args.action != "start":
-            return {"command": args.action, "time": int(time.time()), "initiator": "localApp"}
+            cmd = {"command": args.action, "time": int(time.time()), "initiator": "localApp"}
+            if args.action == "spot" and args.mode is not None:
+                # unverified: same keys the app puts in a region's params,
+                # sent at the top level as roombapy does for extra params
+                cmd["operatingMode"] = args.mode
+                cmd["padWetness"] = {"disposable": args.wetness, "reusable": args.wetness}
+            return cmd
         lc = state.get("lastCommand") or {}
         if not lc.get("pmap_id"):
             lc = find_last_start(Path(args.from_log)) if args.from_log else load_config().get("last_start") or {}
@@ -485,7 +491,7 @@ def cmd_send(args) -> None:
         new_regions = []
         for r in regions:
             params = dict(r.get("params") or {})
-            params["operatingMode"] = args.mode
+            params["operatingMode"] = 4 if args.mode is None else args.mode
             params["padWetness"] = {"disposable": args.wetness, "reusable": args.wetness}
             new_regions.append({"region_id": r.get("region_id"), "type": r.get("type", "rid"), "params": params})
         return {"command": "start", "time": int(time.time()), "initiator": "localApp", "ordered": 1,
@@ -1135,7 +1141,7 @@ def main(argv=None) -> None:
     sd = sub.add_parser("send", help="send a command: start (mop only by default) / pause / resume / stop / dock")
     conn(sd)
     sd.add_argument("action", choices=["start", "spot", "wipe", "pause", "resume", "stop", "dock", "find"])
-    sd.add_argument("--mode", type=int, default=4, help="operatingMode for start: 4=mop only (default), 6=vac+mop, 2=vac only")
+    sd.add_argument("--mode", type=int, default=None, help="operatingMode: 4=mop only (start default), 6=vac+mop, 2=vac only. With spot: experimental")
     sd.add_argument("--wetness", type=int, default=2, choices=[1, 2, 3], help="pad wetness 1-3 (default 2)")
     sd.add_argument("--region", action="append", help="room id (default: rooms of the app's last job)")
     sd.add_argument("--from-log", help="take map/rooms from the last app-started job in this recording")
