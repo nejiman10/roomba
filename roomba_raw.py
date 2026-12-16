@@ -418,12 +418,12 @@ def cmd_cloud_events(args) -> None:
         print(f"\n## {when} done={m.get('done_raw')} pauseId={m.get('pauseId')} dur={m.get('durationM')}m "
               f"oModeStats={fmt(m.get('oModeStats'))}")
         t0 = tl.get("startTime") or t
-        for ev in tl.get("finEvents") or []:
-            if not isinstance(ev, dict):
-                continue
+        evs = [e for e in (tl.get("finEvents") or []) if isinstance(e, dict)]
+        evs.sort(key=lambda e: e.get("ts") if isinstance(e.get("ts"), (int, float)) else 0)
+        for ev in evs:
             if want and ev.get("type") not in want:
                 continue
-            et = ev.get("startTime") or ev.get("time") or ev.get("ts")
+            et = ev.get("ts") or ev.get("startTime") or ev.get("time")
             rel = f"+{(et - t0) / 60:5.1f}m " if isinstance(et, (int, float)) and isinstance(t0, (int, float)) else ""
             print(f"  {rel}{fmt(_strip_ids(ev))[:args.width]}")
     if args.keys:
